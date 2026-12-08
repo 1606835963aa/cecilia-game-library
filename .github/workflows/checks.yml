@@ -1,0 +1,46 @@
+name: Windows 检查
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查提交中的私人文件
+        shell: pwsh
+        run: |
+          $settings = git ls-files -- ':(icase)config.json'
+          if ($LASTEXITCODE -ne 0 -or $settings) { throw '私人设置出现在提交中' }
+          $private = git ls-files -i -c --exclude-from=.gitignore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($private) { throw "提交中含有应被忽略的本地文件：$private" }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt httpx playwright
+      - run: python packaging/fetch_cold_codecs.py
+      - run: python -m unittest discover -s tests
+        env:
+          CECILIA_UI_TEST: '1'
+          CECOLD_JXL_BIN: ${{ github.workspace }}/codecs
+          CECOLD_PNG_TOOL: ${{ github.workspace }}/codecs/packPNG.exe
+      - name: 正式版本标签与程序版本一致
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        run: python -c "import os,sys; from app_version import VERSION; sys.exit(os.environ['GITHUB_REF_NAME'].removeprefix('v') != VERSION)"
+      - name: 构建并核对绿色版
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python packaging/build.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python packaging/check_portable.py

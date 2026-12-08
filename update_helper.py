@@ -298,11 +298,14 @@ def apply_update(plan_path):
                 kernel.CloseHandle(handle)
         if restored and not active_request(root):
             for extractor in plan.get("extractors", []):
-                kernel, handle = process_handle(extractor["pid"])
+                handle = None
                 try:
+                    kernel, handle = process_handle(extractor["pid"])
                     if not handle or kernel.WaitForSingleObject(handle, 0) == 0:
                         subprocess.Popen([str(root / "自动解压.exe"), *extractor["args"]], cwd=root,
                                          env=restart_environment(), creationflags=subprocess.CREATE_NEW_CONSOLE)
+                except OSError:
+                    pass
                 finally:
                     if handle:
                         kernel.CloseHandle(handle)

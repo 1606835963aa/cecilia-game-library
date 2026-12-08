@@ -200,32 +200,36 @@ class Importer:
         shutil.rmtree(games_root() / IMPORTING_DIR, ignore_errors=True)
         shutil.rmtree(IMPORT_WORK_DIR, ignore_errors=True)
 
+    def _enqueue_locked(self, items, mode, delete_archive):
+        jobs = []
+        for item in items:
+            job = {
+                "id": next(self.ids),
+                "kind": item.get("kind"),
+                "path": str(item.get("path") or ""),
+                "name": item.get("name") or Path(str(item.get("path"))).name,
+                "exe": item.get("exe") or "",
+                "password": (item.get("password") or "").strip(),
+                "mode": "link" if item.get("in_library_dir") else mode,
+                "delete_archive": bool(delete_archive),
+                "state": "waiting",
+                "message": "排队中",
+                "progress": None,
+            }
+            if job["kind"] not in ("folder", "apk", "archive"):
+                continue
+            jobs.append(job)
+            self.records.append(job)
+        finished = [j for j in self.records if j["state"] in ("done", "failed")]
+        for j in finished[:-KEEP_JOBS]:
+            self.records.remove(j)
+        return jobs
+
     def start(self, items, mode="move", delete_archive=False):
         if mode not in FOLDER_MODES:
             raise ValueError("不认识的导入方式")
-        jobs = []
         with self.lock:
-            for item in items:
-                job = {
-                    "id": next(self.ids),
-                    "kind": item.get("kind"),
-                    "path": str(item.get("path") or ""),
-                    "name": item.get("name") or Path(str(item.get("path"))).name,
-                    "exe": item.get("exe") or "",
-                    "password": (item.get("password") or "").strip(),
-                    "mode": "link" if item.get("in_library_dir") else mode,
-                    "delete_archive": bool(delete_archive),
-                    "state": "waiting",
-                    "message": "排队中",
-                    "progress": None,
-                }
-                if job["kind"] not in ("folder", "apk", "archive"):
-                    continue
-                jobs.append(job)
-                self.records.append(job)
-            finished = [j for j in self.records if j["state"] in ("done", "failed")]
-            for j in finished[:-KEEP_JOBS]:
-                self.records.remove(j)
+            jobs = self._enqueue_locked(items, mode, delete_archive)
         for job in jobs:
             self.queue.put(job)
         return [j["id"] for j in jobs]
@@ -386,14 +390,17 @@ class Importer:
                     added_games=[(g["id"], g["path"]) for g in found])
 
     def retry(self, job_id, password):
+        # 查找、校验、移除和重新入队放在同一把锁里，防止连点两次重试出现竞态。
         with self.lock:
             old = next((j for j in self.records if j["id"] == job_id), None)
-        if not old or old["state"] != "failed":
-            raise ValueError("这条导入不能重试")
-        item = dict(old, password=password)
-        with self.lock:
+            if not old or old["state"] != "failed":
+                raise ValueError("这条导入不能重试")
+            item = dict(old, password=password)
             self.records.remove(old)
-        return self.start([item], old["mode"], old["delete_archive"])
+            jobs = self._enqueue_locked([item], old["mode"], old["delete_archive"])
+        for job in jobs:
+            self.queue.put(job)
+        return [j["id"] for j in jobs]
 
 
 class ImportFailed(Exception):

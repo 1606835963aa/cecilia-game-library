@@ -50,7 +50,7 @@ try:
     from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
     from fastapi.staticfiles import StaticFiles
 except ImportError as e:
-    fatal(f"缺少 Python 模块：{e.name}\n\n在命令行运行下面这条命令装上：\npip install fastapi uvicorn psutil pywin32 Pillow pywebview")
+    fatal(f"缺少 Python 模块：{e.name}\n\n在命令行运行下面这条命令装上：\npython -m pip install -r requirements.txt")
 
 import importer
 import library
@@ -67,6 +67,7 @@ from auto_extract import (ANDROID_MODES, APP_DIR, EVENT_PREFIX, FROZEN, ROOT, ad
 WEB_DIR = APP_DIR / "web"
 ICON = WEB_DIR / "icon.ico"
 WINDOW_STATE = ROOT / "data" / "window.json"
+RUNTIME_STATE = ROOT / "data" / "runtime.json"
 WEBVIEW_DATA = ROOT / "data" / "webview"
 PORT = int(os.environ.get("GAME_LIBRARY_PORT") or 8765)  # 开发时换个端口，就能和正在用的游戏库同时开
 APP_ID = "game-library"
@@ -108,16 +109,22 @@ class PlayTracker:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.running = {}  # game_id -> 记录
+        self.running = {}    # game_id -> 记录
+        self.launching = set()
 
     def launch(self, game):
         folder = library.to_abs(game["path"]).resolve()
         exe = folder / game["exe"]
         if not game["exe"] or not exe.is_file():
             raise HTTPException(400, "找不到主程序，请在详情里重新选一个")
+        gid = game["id"]
         with self.lock:
-            if game["id"] in self.running:
+            if gid in self.running or gid in self.launching:
                 raise HTTPException(409, "这个游戏已经在运行了")
+            self.launching.add(gid)
+        session = None
+        try:
+            # 权限修复可能递归扫描整个游戏文件夹，放在锁外避免卡住页面轮询。
             if library.ensure_normal_integrity(folder, game["exe"]):
                 log(f"{game['name']} 的文件带低完整性标签（会让游戏以低权限运行而闪退），已恢复成普通权限")
             proc = subprocess.Popen(
@@ -126,15 +133,28 @@ class PlayTracker:
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
                 close_fds=True,
             )
-            self.running[game["id"]] = {
-                "name": game["name"],
-                "proc": proc,
-                "prefix": os.path.normcase(str(folder)) + os.sep,
-                "session": library.start_session(game["id"]),
-                "started": time.time(),
-                "last_seen": time.time(),
-                "seen": False,
-            }
+            session = library.start_session(gid)
+            now = time.time()
+            with self.lock:
+                self.running[gid] = {
+                    "name": game["name"],
+                    "proc": proc,
+                    "prefix": os.path.normcase(str(folder)) + os.sep,
+                    "session": session,
+                    "started": now,
+                    "last_seen": now,
+                    "seen": False,
+                }
+                self.launching.discard(gid)
+        except Exception:
+            with self.lock:
+                self.launching.discard(gid)
+            if session is not None:
+                try:
+                    library.update_session(session, 0, finished=True)
+                except Exception:
+                    pass
+            raise
         log(f"启动：{game['name']}")
 
     def seconds(self):
@@ -143,7 +163,7 @@ class PlayTracker:
 
     def active(self):
         with self.lock:
-            return bool(self.running)
+            return bool(self.running or self.launching)
 
     def _game_exes(self):
         paths = []
@@ -518,7 +538,7 @@ def scan_and_queue(full=False):
 @app.post("/api/scan")
 async def api_scan(request: Request):
     body = await request.json() if await request.body() else {}
-    return scan_and_queue(full=bool(body.get("full")))
+    return await run_blocking(scan_and_queue, bool(body.get("full")))
 
 
 @app.get("/api/refresh")
@@ -606,7 +626,7 @@ async def api_record_wishlist_version(game_id: int, request: Request):
         raise HTTPException(400, "这款游戏没有愿望单版本记录")
     if not version or len(version) > 80:
         raise HTTPException(400, "请填写 80 个字以内的版本号")
-    wishlist.record_version(game_id, version, "手动填写", "manual")
+    await run_blocking(wishlist.record_version, game_id, version, "手动填写", "manual")
     return {"ok": True}
 
 
@@ -640,7 +660,7 @@ async def api_update(game_id: int, request: Request):
     fields = await request.json()
     require_game(game_id, request)
     try:
-        library.update_game(game_id, fields)
+        await run_blocking(library.update_game, game_id, fields)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
@@ -685,7 +705,7 @@ async def api_set_exe(game_id: int, request: Request):
     exe = (await request.json()).get("exe", "")
     require_game(game_id, request, local=True)
     try:
-        library.set_exe(game_id, exe)
+        await run_blocking(library.set_exe, game_id, exe)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
@@ -703,7 +723,7 @@ async def api_image(game_id: int, kind: str, request: Request):
     if not raw or len(raw) > 30 * 1024 * 1024:
         raise HTTPException(400, "图片为空或超过 30MB")
     try:
-        library.save_custom_image(game_id, raw, kind)
+        await run_blocking(library.save_custom_image, game_id, raw, kind)
     except Exception:
         raise HTTPException(400, "这个文件不是能识别的图片")
     return {"ok": True}
@@ -744,14 +764,14 @@ ARCHIVE_TYPES = ("压缩包 (*.zip;*.rar;*.7z;*.001;*.exe)", "所有文件 (*.*)
 
 @app.post("/api/import/pick")
 async def api_import_pick(request: Request):
-    # 用系统自带的选择窗口挑压缩包或文件夹
+    # 用系统自带的选择窗口挑压缩包或文件夹，放到工作线程以免弹窗期间卡住页面轮询。
     if not shell.window:
         raise HTTPException(400, "在浏览器里打开时用不了，请在游戏库窗口里导入")
     folder = (await request.json()).get("what") == "folder"
     if folder:
-        picked = shell.window.create_file_dialog(webview.FileDialog.FOLDER)
+        picked = await run_blocking(lambda: shell.window.create_file_dialog(webview.FileDialog.FOLDER))
     else:
-        picked = shell.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True, file_types=ARCHIVE_TYPES)
+        picked = await run_blocking(lambda: shell.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True, file_types=ARCHIVE_TYPES))
     return {"paths": list(picked or [])}
 
 
@@ -1001,12 +1021,53 @@ def auto_scan_loop():
 
 
 # ---------------------------------------------------------------- 窗口
-def already_running():
+def _probe_port(port):
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=2) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as resp:
             return json.loads(resp.read()).get("app") == APP_ID
     except Exception:
         return False
+
+
+def active_port():
+    """找到正在运行的本机游戏库监听端口，兼容默认端口被占而切到随机端口的情况。"""
+    candidates = []
+    try:
+        info = json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))
+        pid, port = int(info.get("pid", 0)), int(info.get("port", 0))
+        if pid and 0 < port < 65536 and psutil.pid_exists(pid):
+            candidates.append(port)
+    except (OSError, ValueError, TypeError):
+        pass
+    if PORT not in candidates:
+        candidates.append(PORT)
+    for port in candidates:
+        if _probe_port(port):
+            return port
+    return None
+
+
+def write_runtime_port(port):
+    try:
+        RUNTIME_STATE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = RUNTIME_STATE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "port": port}), encoding="utf-8")
+        os.replace(tmp, RUNTIME_STATE)
+    except OSError:
+        pass
+
+
+def clear_runtime_port():
+    try:
+        info = json.loads(RUNTIME_STATE.read_text(encoding="utf-8"))
+        if info.get("pid") == os.getpid():
+            RUNTIME_STATE.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def already_running():
+    return active_port() is not None
 
 
 def pick_port():
@@ -1069,7 +1130,7 @@ class Shell:
         webview.start(private_mode=False, storage_path=str(WEBVIEW_DATA), icon=str(ICON))
 
     def on_shown(self):
-        self.hwnd = self.window.native.Handle.ToInt32()
+        self.hwnd = int(self.window.native.Handle.ToInt64())
         self.paint_title_bar()
         self.frame = CustomFrame(self.hwnd)
         self.on_ui_thread(self.frame.install)
@@ -1126,6 +1187,7 @@ class Shell:
 
     def on_closing(self):
         lock_all_group_sessions()
+        self.save_state()
         if tracker.active() or imports.busy() or refresh.busy():
             self.hidden = True
             if self.itch.window:
@@ -1139,14 +1201,18 @@ class Shell:
             else:
                 log("窗口藏起来了，还在解压和刷新，完成后再退出")
             return False
-        self.save_state()
         self.itch.shutdown()
 
     def save_state(self):
-        state = dict(self.state, maximized=self.maximized)
+        state = dict(self.state, maximized=bool(self.maximized))
         if not self.maximized:
-            state["width"], state["height"] = self.window.width, self.window.height
+            w = getattr(self.window, "width", None)
+            h = getattr(self.window, "height", None)
+            if not (type(w) is int and type(h) is int and w > 0 and h > 0):
+                return
+            state["width"], state["height"] = w, h
         try:
+            WINDOW_STATE.parent.mkdir(parents=True, exist_ok=True)
             WINDOW_STATE.write_text(json.dumps(state), encoding="utf-8")
         except OSError as e:
             log(f"窗口大小没存上：{e}")
@@ -1229,11 +1295,25 @@ def start_background(browser=False, update_job=None):
     software_updates.start(browser)
 
 
-def show_existing():
+def show_existing(port=None):
     """游戏库已经开着时，让它把窗口叫到前台。"""
+    target_port = port or active_port() or PORT
     ctypes.windll.user32.AllowSetForegroundWindow(-1)  # 允许那个进程把自己的窗口放到最前面
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/show", method="POST", headers={"X-App": APP_ID})
+    req = urllib.request.Request(f"http://127.0.0.1:{target_port}/show", method="POST", headers={"X-App": APP_ID})
     urllib.request.urlopen(req, timeout=5).close()
+
+
+def wait_for_server(server, thread, errors, timeout=15):
+    deadline = time.monotonic() + timeout
+    while not server.started:
+        if errors:
+            raise RuntimeError(f"本机服务启动失败：{errors[0]}") from errors[0]
+        if not thread.is_alive():
+            raise RuntimeError("本机服务意外停止，端口可能被其他程序占用")
+        if time.monotonic() >= deadline:
+            server.should_exit = True
+            raise TimeoutError("本机服务启动超时，请稍后再试")
+        time.sleep(0.05)
 
 
 def main():
@@ -1253,13 +1333,14 @@ def main():
         log("更新任务已结束，请正常打开游戏库")
         return
 
-    if already_running():
+    existing_port = active_port()
+    if existing_port is not None:
         log("游戏库已经开着了，把窗口叫到前台")
         if args.browser:
-            webbrowser.open(f"http://127.0.0.1:{PORT}/")
+            webbrowser.open(f"http://127.0.0.1:{existing_port}/")
             return
         try:
-            show_existing()
+            show_existing(existing_port)
         except OSError as e:
             log(f"没能叫出已经开着的窗口：{e}")
         return
@@ -1279,29 +1360,41 @@ def main():
 
     port = pick_port()
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=server.run, daemon=True).start()
-    while not server.started:
-        time.sleep(0.1)
+    server_errors = []
+
+    def serve():
+        try:
+            server.run()
+        except BaseException as error:
+            server_errors.append(error)
+
+    server_thread = threading.Thread(target=serve, daemon=True)
+    server_thread.start()
+    wait_for_server(server, server_thread, server_errors)
+    write_runtime_port(port)
 
     threading.Thread(target=start_background, args=(args.browser, args.update_job), daemon=True).start()
 
     url = f"http://127.0.0.1:{port}/"
     log(f"游戏库已打开：{url}")
-    if args.browser:
-        webbrowser.open(url)
-        log("在浏览器里打开了游戏库。关掉这个黑窗口就会退出")
-        try:
-            while not exit_requested.wait(1):
+    try:
+        if args.browser:
+            webbrowser.open(url)
+            log("在浏览器里打开了游戏库。关掉这个黑窗口就会退出")
+            try:
+                while not exit_requested.wait(1):
+                    pass
+            except KeyboardInterrupt:
                 pass
-        except KeyboardInterrupt:
-            pass
-    else:
-        # 让任务栏用游戏库自己的图标，而不是 Python 的图标
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("gamegame.library")
-        shell.run(url)
-    server.should_exit = True
-    software_updates.stop.set()
-    log("已退出")
+        else:
+            # 让任务栏用游戏库自己的图标，而不是 Python 的图标
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("gamegame.library")
+            shell.run(url)
+    finally:
+        clear_runtime_port()
+        server.should_exit = True
+        software_updates.stop.set()
+        log("已退出")
 
 
 if __name__ == "__main__":

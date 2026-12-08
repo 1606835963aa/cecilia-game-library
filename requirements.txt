@@ -1,0 +1,8 @@
+certifi
+cryptography
+fastapi
+Pillow
+psutil
+pywebview
+pywin32
+uvicorn

@@ -26,6 +26,7 @@ import msvcrt
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -47,6 +48,7 @@ APP_DIR = Path(getattr(sys, "_MEIPASS", ROOT))
 CONFIG_PATH = ROOT / "config.json"
 STATE_PATH = ROOT / "data" / "extract_state.json"
 LOG_DIR = ROOT / "logs"
+LOG_MAX_BYTES = 2 * 1024 * 1024  # 单份解压日志超过 2MB 后轮转，避免长期常驻无限变大
 WORK_DIR = ROOT / "data"  # 解压时的中转文件夹都放在这里
 SCAN_LOCK = ROOT / "data" / "extract.lock"
 EVENT_PREFIX = "__EXTRACT_EVENT__"
@@ -116,7 +118,13 @@ def log(msg):
     print(line, flush=True)
     try:
         LOG_DIR.mkdir(exist_ok=True)
-        with open(LOG_DIR / "extract.log", "a", encoding="utf-8") as f:
+        log_path = LOG_DIR / "extract.log"
+        if log_path.exists() and log_path.stat().st_size >= LOG_MAX_BYTES:
+            try:
+                os.replace(log_path, LOG_DIR / "extract.log.old")
+            except OSError:
+                pass
+        with open(log_path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass
@@ -719,19 +727,14 @@ def parse_listing(text):
 
 
 def try_list(seven, archive, password):
-    args = ["l", "-slt", "-sccUTF-8"]
-    if password:
-        args.append(f"-p{password}")
+    args = ["l", "-slt", "-sccUTF-8", f"-p{password}" if password else "-p-"]
     rc, out = run_7z(seven, args + [str(archive)])
     return rc == 0, out
 
 
 def verify_password_stream(seven, archive, password, probe_file):
     """把文件内容流式读一点点就够判断密码对不对，避免为了验密码把几个 G 解出来。"""
-    args = ["x", "-so", "-bso0", "-bsp0", "-sccUTF-8"]
-    if password:
-        args.append(f"-p{password}")
-    args += [str(archive), probe_file]
+    args = ["x", "-so", "-bso0", "-bsp0", "-sccUTF-8", f"-p{password}" if password else "-p-", str(archive), probe_file]
     try:
         proc = subprocess.Popen(
             [seven] + args,
@@ -755,10 +758,7 @@ def verify_password_stream(seven, archive, password, probe_file):
 
 
 def verify_password(seven, archive, password, probe_file, tmpdir):
-    args = ["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", f"-o{tmpdir}"]
-    if password:
-        args.append(f"-p{password}")
-    args += [str(archive), probe_file]
+    args = ["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", f"-o{tmpdir}", f"-p{password}" if password else "-p-", str(archive), probe_file]
     try:
         rc, _ = run_7z(seven, args)
     except subprocess.TimeoutExpired:
@@ -777,7 +777,8 @@ def choose_password(seven, archive, candidates):
         probe_entry = next((e for e in files if (e.get("size") or 0) > 0), files[0])
         probe = probe_entry["path"]
         big = (probe_entry.get("size") or 0) > 16 * 1024 * 1024
-        tmpdir = WORK_DIR / "_pwcheck"
+        # 每次试密码用独立临时目录，避免并发解压或手动导入互相删掉探测文件。
+        tmpdir = WORK_DIR / f"_pwcheck_{uuid4().hex}"
 
         def check(password):
             if big:
@@ -963,14 +964,38 @@ def _decrypt_aes_entry(zip_path, info, pwd_bytes, target):
         raise ValueError("zip 文件大小或校验值不正确")
 
 
+WINDOWS_RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def _safe_zip_target(staging_root, filename):
+    """核对 zip 内部路径，防止通过 .. 或 Windows 盘符（如 C:/...）写到中转目录外面。"""
+    normalized = str(filename or "").replace("\\", "/")
+    if not normalized or normalized.startswith("/"):
+        raise ValueError("压缩包里包含不安全的文件路径")
+    parts = [p for p in PurePosixPath(normalized).parts if p not in ("", ".")]
+    if not parts:
+        return None
+    for part in parts:
+        if (part in ("/", "..") or ":" in part or any(ord(ch) < 32 for ch in part)
+                or part.split(".")[0].casefold() in WINDOWS_RESERVED_NAMES):
+            raise ValueError("压缩包里包含不安全的文件路径")
+    target = staging_root.joinpath(*parts)
+    if not target.resolve().is_relative_to(staging_root):
+        raise ValueError("压缩包里包含不安全的文件路径")
+    return target
+
+
 def extract_zip_with_python(zip_path, pwd_bytes, staging):
+    staging = Path(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    staging_root = staging.resolve()
     with zipfile.ZipFile(zip_path) as zf:
         for info in zf.infolist():
-            parts = [p for p in PurePosixPath(info.filename.replace("\\", "/")).parts
-                     if p not in ("", "/", "..")]
-            if not parts:
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise ValueError("压缩包里包含符号链接，已拒绝解压")
+            target = _safe_zip_target(staging_root, info.filename)
+            if target is None:
                 continue
-            target = staging.joinpath(*parts)
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -1045,10 +1070,7 @@ def collect_hints(directory, extra=None, recursive=True):
 def extract_archive(seven, group, password, staging):
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True, exist_ok=True)
-    args = ["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", f"-o{staging}"]
-    if password:
-        args.append(f"-p{password}")
-    args.append(str(group["trigger"]))
+    args = ["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", f"-o{staging}", f"-p{password}" if password else "-p-", str(group["trigger"])]
     rc, out = run_7z(seven, args)
     return rc, out
 
@@ -1612,8 +1634,15 @@ def _scan_once(cfg, seven, state, seen, cooldown, force=False, progress=None):
     else:
         log(f"扫描完成，处理了 {found} 个压缩包")
     for key in list(state):
-        if not Path(key).exists():
-            del state[key]
+        path = Path(key)
+        if path.exists():
+            continue
+        # 下载盘（如移动硬盘）或所在监视目录暂时不可用时，保留已处理记录，免得下次插回全部重解。
+        if path.anchor and not Path(path.anchor).exists():
+            continue
+        if any((root == path or root in path.parents) and not root.exists() for root in watch_roots):
+            continue
+        del state[key]
     save_state(state)
     return report
 
@@ -1647,11 +1676,29 @@ def load_state():
 
 
 def save_state(state):
+    temporary = None
     try:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = STATE_PATH.with_name(f"{STATE_PATH.name}.{uuid4().hex}.tmp")
+        with temporary.open("x", encoding="utf-8") as output:
+            json.dump(state, output, ensure_ascii=False, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.replace(temporary, STATE_PATH)
+                temporary = None
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     except OSError:
         pass
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def watch_loop(cfg, seven, watch_dirs=None):

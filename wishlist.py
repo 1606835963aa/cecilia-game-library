@@ -57,7 +57,8 @@ def record_version(game_id, version, evidence="", status=None):
         # 加入时没有标注的版本保持空白，不能用后来发现的版本补写历史。
         conn.execute(
             "UPDATE games SET latest_version=?,version_checked_at=?,version_status=?,version_evidence=?,version_history=? WHERE id=?",
-            (version or game["latest_version"], now, status or ("found" if version else "unknown"), evidence[:300], json.dumps(history, ensure_ascii=False), game_id),
+            (version or game["latest_version"], now, status or ("found" if version else "unknown"),
+             evidence[:300] if version else game["version_evidence"], json.dumps(history, ensure_ascii=False), game_id),
         )
 
 

@@ -207,10 +207,10 @@
 需要 Windows、[Python 3.11](https://www.python.org/downloads/) 和装在默认位置的 [7-Zip](https://www.7-zip.org/)。下载源代码后，在项目文件夹里装依赖：
 
 ```bash
-pip install cryptography fastapi uvicorn psutil pywin32 Pillow pywebview certifi
+python -m pip install -r requirements.txt
 ```
 
-然后双击 `打开游戏库.bat` 打开游戏库，`启动自动解压.bat` 开始监视下载文件夹。代码结构和开发说明在 [AGENTS.md](AGENTS.md)。
+然后双击 `打开游戏库.bat` 打开游戏库，`启动自动解压.bat` 开始监视下载文件夹。
 </details>
 
 <a id="license"></a>

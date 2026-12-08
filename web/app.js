@@ -48,6 +48,7 @@ const state = {
   collapsed: new Set(JSON.parse(localGet('collapsed') || '[]')),
   route: { page: 'home' },
   lastJson: '',
+  lastStructureJson: '',
   loadRequest: 0,
   appliedLoad: 0,
   visibilityVersion: 0,
@@ -71,6 +72,20 @@ function localSet(key, val) { try { localStorage.setItem(key, val); } catch { /*
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function safeExternalUrl(raw) {
+  try {
+    const url = new URL(String(raw || ''));
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+function sourceLink(source, id) {
+  const src = SOURCES[source];
+  return src && id ? safeExternalUrl(src.link(id)) : '';
 }
 
 async function api(method, path, body, contentType) {
@@ -391,12 +406,15 @@ function heroHtml(g) {
 }
 
 function actionBarHtml(g) {
-  if (g.is_wishlist) return `<div class="action-bar wish-actions">
+  if (g.is_wishlist) {
+    const link = sourceLink(g.meta_source, g.meta_id);
+    return `<div class="action-bar wish-actions">
     <span class="wish-label">愿望单 · 尚未下载</span>
     <button class="btn btn-primary" data-wish-check>检查版本</button>
     <button class="btn" data-wish-attach>关联已下载游戏</button>
-    <div class="spacer"></div><a class="btn" href="${esc(SOURCES[g.meta_source].link(g.meta_id))}" target="_blank" rel="noopener noreferrer">${ICONS.external}打开官网</a>
+    <div class="spacer"></div>${link ? `<a class="btn" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${ICONS.external}打开官网</a>` : ''}
   </div>`;
+  }
   return `
     <div class="action-bar">
       ${g.platform === 'PC'
@@ -439,8 +457,9 @@ function shotsHtml(g) {
 
 function metaCardHtml(g) {
   const src = SOURCES[g.meta_source];
+  const link = sourceLink(g.meta_source, g.meta_id);
   const rows = [['开发者', esc(g.developer)], ['发行日期', esc(g.released)],
-    ['资料来源', src ? `<a class="ext" href="${src.link(g.meta_id)}" target="_blank" rel="noreferrer">${src.label} ${ICONS.external}</a>` : '']]
+    ['资料来源', src && link ? `<a class="ext" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${src.label} ${ICONS.external}</a>` : '']]
     .filter(([, v]) => v);
   return `
     <section class="card">
@@ -775,7 +794,7 @@ function renderSoftwareUpdate(update) {
     <div class="update-actions">
       <button class="btn" data-update="check" ${working || update.phase === 'ready' ? 'disabled' : ''}>检查更新</button>
       ${ready ? `<button class="btn" data-update="install">${update.phase === 'ready' ? '更新并重新打开' : '下载并更新'}</button>` : ''}
-      <a class="link" href="${esc(update.release_url)}" target="_blank" rel="noopener">发布页 ${ICONS.external}</a>
+      <a class="link" href="${esc(safeExternalUrl(update.release_url))}" target="_blank" rel="noopener noreferrer">发布页 ${ICONS.external}</a>
     </div>
     ${update.checked_at ? `<p class="hint update-checked">上次检查 ${esc(update.checked_at)}</p>` : ''}`;
   if (focusSelector) box.querySelector(focusSelector)?.focus({ preventScroll: true });
@@ -1067,6 +1086,7 @@ function hideLockedGroups() {
   const hidden = new Set(state.groups.filter(g => g.hidden).map(g => g.id));
   if (!hidden.size) return;
   state.lastJson = '';
+  state.lastStructureJson = '';
   applyLibrary({
     games: state.games.filter(g => !hidden.has(g.group_id)),
     groups: state.groups.filter(g => !g.hidden),
@@ -1265,7 +1285,9 @@ async function runSearch() {
 async function useMatch(btn) {
   const r = state.matchResults[+btn.dataset.use];
   const id = state.matchId;
-  $('#match-results').querySelectorAll('button').forEach(b => { b.disabled = true; });
+  const buttons = [...$('#match-results').querySelectorAll('button')];
+  const originalHtml = btn.innerHTML;
+  buttons.forEach(b => { b.disabled = true; });
   btn.innerHTML = '<i class="spinner"></i>获取中';
   try {
     const result = await api('POST', id == null ? '/api/wishlist' : `/api/games/${id}/match`, { source: r.source, id: r.id, version: $('#wish-baseline-input').value.trim() });
@@ -1277,7 +1299,8 @@ async function useMatch(btn) {
     if (id == null || actualId !== id) location.hash = `#/game/${actualId}`;
   } catch (e) {
     toast(e.message, true);
-    runSearch();
+    buttons.forEach(b => { b.disabled = false; });
+    btn.innerHTML = originalHtml;
   }
 }
 
@@ -1396,6 +1419,41 @@ function applyLibrary(data, full) {
   renderAll(full);
 }
 
+// 排除运行中游戏每隔几秒递增的计时字段，用来判断是否只需局部刷新时长文字。
+function structureSignature(data) {
+  return JSON.stringify({
+    groups: data.groups,
+    statuses: data.statuses,
+    games: data.games.map(g => (g.running_seconds == null
+      ? g
+      : { ...g, running_seconds: true, play_seconds: 0 })),
+  });
+}
+
+function updateRunningTimers() {
+  renderTopbar();
+  if (state.route.page === 'game') {
+    updateGameLive();
+    return;
+  }
+  if (!['home', 'wishlist', 'group'].includes(state.route.page)) return;
+  for (const g of state.games) {
+    if (!isRunning(g)) continue;
+    for (const tile of view.querySelectorAll(`.tile[data-gid="${g.id}"] .meta`)) {
+      tile.textContent = `运行中 · ${fmtRunning(g.running_seconds)}`;
+    }
+    const spotMeta = view.querySelector(`.spotlight[data-gid="${g.id}"] .sp-meta`);
+    if (spotMeta) {
+      const played = !!g.last_played;
+      spotMeta.innerHTML = [
+        `正在运行 · ${fmtRunning(g.running_seconds)}`,
+        played && `游戏时间 ${fmtDuration(g.play_seconds)}`,
+        g.version && `v${esc(g.version)}`,
+      ].filter(Boolean).join('<i class="dot"></i>');
+    }
+  }
+}
+
 async function load(full = false) {
   const order = ++state.loadRequest;
   try {
@@ -1404,7 +1462,17 @@ async function load(full = false) {
     state.appliedLoad = order;
     const json = JSON.stringify(data);
     if (!full && json === state.lastJson) return;
+    const structureJson = structureSignature(data);
+    const timersOnly = !full && state.lastStructureJson && structureJson === state.lastStructureJson && state.sort !== 'playtime';
     state.lastJson = json;
+    state.lastStructureJson = structureJson;
+    if (timersOnly) {
+      state.games = data.games;
+      state.groups = data.groups;
+      state.statuses = data.statuses;
+      updateRunningTimers();
+      return;
+    }
     applyLibrary(data, full);
   } catch (e) {
     toast(e.message, true);
@@ -1428,6 +1496,7 @@ async function saveField(id, field, value) {
     if (!g) return;
     Object.assign(g, { [field]: value });
     state.lastJson = '';
+    state.lastStructureJson = '';
     renderTopbar();
     renderSidebar();
     if (state.route.page === 'home') renderHome();

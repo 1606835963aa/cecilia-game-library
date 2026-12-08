@@ -87,11 +87,18 @@ def connect():
     # 分组和图片请求会频繁查询，事务结束时立即释放 Windows 上的文件句柄。
     with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn, conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 10000")
         yield conn
 
 
 def init_db():
     with connect() as conn:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS game_groups (
@@ -416,11 +423,28 @@ def extract_icon(exe_path, out_path):
         win32api.FreeLibrary(handle)
 
 
+CUSTOM_IMAGE_KINDS = ("cover", "hero")
+
+
 def refresh_icon(conn, game_id, folder, exe):
     """按当前主程序重新取图标。"""
     name = f"{game_id}-icon.png"
     if exe and extract_icon(folder / exe, COVER_DIR / name):
         conn.execute("UPDATE games SET icon=? WHERE id=?", (name, game_id))
+
+
+def refresh_icons_outside_lock(tasks):
+    """在数据库锁外提取主程序图标，完成后短时间加锁写回，避免扫描和导入阻塞界面。"""
+    updated = []
+    for game_id, folder, exe in tasks:
+        if not exe:
+            continue
+        name = f"{game_id}-icon.png"
+        if extract_icon(Path(folder) / exe, COVER_DIR / name):
+            updated.append((name, game_id))
+    if updated:
+        with _db_lock, connect() as conn:
+            conn.executemany("UPDATE games SET icon=? WHERE id=?", updated)
 
 
 def save_image(img, name, kind):
@@ -436,6 +460,8 @@ def save_image(img, name, kind):
 
 def save_custom_image(game_id, raw, kind):
     """手动换的封面（cover）或横幅大图（hero）。"""
+    if kind not in CUSTOM_IMAGE_KINDS:
+        raise ValueError("不支持的图片类型")
     from PIL import Image
 
     img = Image.open(io.BytesIO(raw))
@@ -448,6 +474,8 @@ def save_custom_image(game_id, raw, kind):
 
 def reset_image(game_id, kind):
     """去掉手动换的图，换回刮削到的那张（没有就空着）。"""
+    if kind not in CUSTOM_IMAGE_KINDS:
+        raise ValueError("不支持的图片类型")
     scraped = f"{game_id}-{kind}.jpg"
     with _db_lock, connect() as conn:
         conn.execute(f"UPDATE games SET {kind}=? WHERE id=?",
@@ -477,7 +505,23 @@ def scan(full=False):
         if root.is_dir():
             found.extend(find_games(root, depth))
 
+    # 先在数据库锁外完成目录体积统计与权限修复，避免刷新时长时间堵住读写请求。
+    with connect() as conn:
+        snapshot = {row["path"]: dict(row) for row in conn.execute("SELECT path, platform FROM games WHERE is_wishlist=0")}
+    gone_keys = {(Path(rel).name.lower(), row["platform"]) for rel, row in snapshot.items() if not to_abs(rel).exists()}
+    prepared_sizes = {}
+    checked_integrity = set()
+    for g in found:
+        rel = to_rel(g["path"])
+        is_new = rel not in snapshot and (Path(rel).name.lower(), g["platform"]) not in gone_keys
+        if full or is_new:
+            prepared_sizes[rel] = folder_size(g["path"])
+        if is_new and g["platform"] == "PC":
+            ensure_normal_integrity(g["path"], g["exe"])
+            checked_integrity.add(rel)
+
     added, added_ids = [], []
+    icon_tasks = []
     with _db_lock, connect() as conn:
         existing = {row["path"]: row for row in conn.execute("SELECT * FROM games WHERE is_wishlist=0")}
         # 文件夹（或 apk）被挪了位置：按名字认回原来那条记录，资料和游玩时长都留着
@@ -498,17 +542,22 @@ def scan(full=False):
                     seen.add(moved["path"])
                     continue
                 added.append(g["name"])
-                added_ids.append(insert_game(conn, g))
+                gid = insert_game(
+                    conn, g, size_bytes=prepared_sizes.get(rel),
+                    check_integrity=rel not in checked_integrity, extract_icon_now=False,
+                )
+                added_ids.append(gid)
+                icon_tasks.append((gid, g["path"], g["exe"]))
                 continue
             updates = {"missing": 0, "suspicious": extras[0], "ad_files": extras[1]}
             if not row["exe_locked"] and row["exe"] != g["exe"]:
                 updates.update(exe=g["exe"], engine=g["engine"])
             if full:
-                updates["size_bytes"] = folder_size(g["path"])
+                updates["size_bytes"] = prepared_sizes.get(rel, row["size_bytes"])
             sets = ", ".join(f"{k}=?" for k in updates)
             conn.execute(f"UPDATE games SET {sets} WHERE id=?", (*updates.values(), row["id"]))
             if "exe" in updates or (full and not row["icon"]):
-                refresh_icon(conn, row["id"], g["path"], updates.get("exe", row["exe"]))
+                icon_tasks.append((row["id"], g["path"], updates.get("exe", row["exe"])))
 
         missing = 0
         for rel, row in existing.items():
@@ -516,19 +565,23 @@ def scan(full=False):
                 if not row["missing"]:
                     conn.execute("UPDATE games SET missing=1 WHERE id=?", (row["id"],))
                 missing += 1
+    refresh_icons_outside_lock(icon_tasks)
     return {"added": added, "added_ids": added_ids, "missing": missing, "total": len(found)}
 
 
-def insert_game(conn, g, exe_locked=False):
-    if g["platform"] == "PC":
+def insert_game(conn, g, exe_locked=False, *, size_bytes=None, check_integrity=True, extract_icon_now=True):
+    if check_integrity and g["platform"] == "PC":
         ensure_normal_integrity(g["path"], g["exe"])
+    if size_bytes is None:
+        size_bytes = folder_size(g["path"])
     cur = conn.execute(
         "INSERT INTO games (path, name, version, platform, engine, exe, exe_locked, suspicious, ad_files, size_bytes, added_at)"
         " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (to_rel(g["path"]), g["name"], g["version"], g["platform"], g["engine"], g["exe"], int(exe_locked),
-         json.dumps(g["suspicious"], ensure_ascii=False), g["ad_files"], folder_size(g["path"]), now_str()),
+         json.dumps(g["suspicious"], ensure_ascii=False), g["ad_files"], size_bytes, now_str()),
     )
-    refresh_icon(conn, cur.lastrowid, g["path"], g["exe"])
+    if extract_icon_now:
+        refresh_icon(conn, cur.lastrowid, g["path"], g["exe"])
     return cur.lastrowid
 
 
@@ -554,6 +607,9 @@ def add_game(path, exe=""):
     g = describe(path, exe)
     if not g:
         raise ValueError("没认出游戏：文件夹里找不到能运行的 exe")
+    if g["platform"] == "PC":
+        ensure_normal_integrity(g["path"], g["exe"])
+    size_bytes = folder_size(g["path"])
     with _db_lock, connect() as conn:
         row = conn.execute("SELECT id FROM games WHERE path=?", (to_rel(path),)).fetchone()
         if row:
@@ -561,7 +617,10 @@ def add_game(path, exe=""):
             if exe:
                 conn.execute("UPDATE games SET exe=?, exe_locked=1 WHERE id=?", (exe, row["id"]))
             return row["id"], False
-        return insert_game(conn, g, exe_locked=bool(exe)), True
+        gid = insert_game(conn, g, exe_locked=bool(exe), size_bytes=size_bytes,
+                          check_integrity=False, extract_icon_now=False)
+    refresh_icons_outside_lock([(gid, g["path"], g["exe"])])
+    return gid, True
 
 
 def find_by_path(path):
@@ -731,17 +790,29 @@ def get_game(game_id, *, unlocked_groups=None):
 EDITABLE = {"name", "version", "status", "rating", "tags", "notes", "wish_version"}
 
 
+TEXT_EDITABLE = {"name", "version", "tags", "notes", "wish_version"}
+
+
 def update_game(game_id, fields):
+    if not isinstance(fields, dict):
+        raise ValueError("提交的数据格式不对")
     fields = {k: v for k, v in fields.items() if k in EDITABLE}
+    for key in TEXT_EDITABLE & fields.keys():
+        if fields[key] is None:
+            fields[key] = ""
+        elif not isinstance(fields[key], str):
+            raise ValueError("字段内容格式不对")
     if "status" in fields and fields["status"] not in STATUSES:
         raise ValueError("状态不对")
     if "rating" in fields:
+        if isinstance(fields["rating"], bool):
+            raise ValueError("评分格式不对")
         fields["rating"] = max(0, min(5, int(fields["rating"])))
     if "wish_version" in fields:
-        fields["wish_version"] = str(fields["wish_version"] or "").strip()
+        fields["wish_version"] = fields["wish_version"].strip()
         if len(fields["wish_version"]) > 80:
             raise ValueError("版本号请控制在 80 个字以内")
-    if "name" in fields and not str(fields["name"]).strip():
+    if "name" in fields and not fields["name"].strip():
         raise ValueError("名字不能为空")
     if not fields:
         return

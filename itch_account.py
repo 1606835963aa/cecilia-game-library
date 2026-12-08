@@ -225,7 +225,8 @@ class ItchAccount:
             def finish(task):
                 try:
                     for cookie in task.Result:
-                        if str(cookie.Domain).lstrip(".").lower() == "itch.io":
+                        domain = str(cookie.Domain).lstrip(".").lower()
+                        if domain == "itch.io" or domain.endswith(".itch.io"):
                             manager.DeleteCookie(cookie)
                 except Exception as error:
                     errors.append(error)

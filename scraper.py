@@ -42,6 +42,7 @@ except ImportError:
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) gamegame-library/1.0"  # itch.io 会拦不以 Mozilla 开头的请求
 DOWNLOAD_LIMIT = 30 * 1024 * 1024
+MAX_RPA_INDEX = 64 * 1024 * 1024  # 限制 Ren'Py 资源包目录解压大小，防止畸形文件撑爆内存
 MAX_SCREENSHOTS = 8
 SMALL_HERO_WIDTH = 1100
 
@@ -233,7 +234,17 @@ def read_rpa(path):
         offset = int(parts[1], 16)
         key = int(parts[2], 16) if parts[0] == b"RPA-3.0" else 0
         f.seek(offset)
-        index = _BasicTypesOnly(io.BytesIO(zlib.decompress(f.read())), encoding="latin-1").load()
+        compressed = f.read(MAX_RPA_INDEX + 1)
+        if len(compressed) > MAX_RPA_INDEX:
+            raise ValueError("资源包目录过大")
+        decompressor = zlib.decompressobj()
+        raw_index = decompressor.decompress(compressed, MAX_RPA_INDEX + 1)
+        if len(raw_index) > MAX_RPA_INDEX or decompressor.unconsumed_tail:
+            raise ValueError("资源包目录解压后过大")
+        raw_index += decompressor.flush(MAX_RPA_INDEX + 1 - len(raw_index))
+        if len(raw_index) > MAX_RPA_INDEX:
+            raise ValueError("资源包目录解压后过大")
+        index = _BasicTypesOnly(io.BytesIO(raw_index), encoding="latin-1").load()
 
     found = {}
     for name, chunks in index.items():
