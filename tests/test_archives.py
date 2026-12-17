@@ -111,11 +111,15 @@ class ArchiveTests(unittest.TestCase):
         for item in self.patches:
             item.start()
         extract._rar_multivolume.cache_clear()
+        extract._executable_archive.cache_clear()
+        extract._verify_embedded_archive.cache_clear()
 
     def tearDown(self):
         for item in reversed(self.patches):
             item.stop()
         extract._rar_multivolume.cache_clear()
+        extract._executable_archive.cache_clear()
+        extract._verify_embedded_archive.cache_clear()
         self.temporary.cleanup()
 
     def parts(self):
@@ -533,3 +537,202 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(outputs), 1)
         self.assertEqual(outputs[0].read_bytes(), content)
         self.assertTrue(all(p.exists() for p in paths))
+
+    def test_polyglot_jpeg_with_embedded_7z_and_plain_jpeg_are_distinguished(self):
+        self.require_seven()
+        plain = self.downloads / "PlainPhoto.jpg"
+        plain.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 128 + b"\xff\xd9")
+        self.assertIsNone(extract.archive_group(plain))
+
+        source = self.root / "payload.txt"
+        source.write_text("polyglot content", encoding="utf-8")
+        raw_7z = self.root / "inner.7z"
+        code, report = extract.run_7z(self.seven, ["a", "-t7z", "-mhe=on", "-pexample-password", str(raw_7z), str(source)])
+        self.assertEqual(code, 0, report)
+        polyglot = self.downloads / "HiddenCover.jpg"
+        polyglot.write_bytes(plain.read_bytes() + raw_7z.read_bytes())
+
+        group = extract.archive_group(polyglot)
+        self.assertIsNotNone(group)
+        self.assertEqual(group["name_override"], "HiddenCover")
+        cfg = dict(self.config(delete=False), passwords=["example-password"])
+        ok, message = extract.process_group(self.seven, group, cfg, ["example-password"], [self.downloads])
+        self.assertTrue(ok, message)
+        outputs = list((self.root / "games").glob("Game_*/payload.txt"))
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].read_text(encoding="utf-8"), "polyglot content")
+
+    def test_stripped_suffix_multivolume_gets_clean_aliases_in_readable_group(self):
+        self.require_seven()
+        source = self.root / "big.bin"
+        source.write_bytes(os.urandom(90_000))
+        code, report = extract.run_7z(self.seven, ["a", "-t7z", "-mx=0", "-v50k", str(self.downloads / "AutumnStory.7z"), str(source)])
+        self.assertEqual(code, 0, report)
+        p1 = self.downloads / "AutumnStory.7z.001"
+        p2 = self.downloads / "AutumnStory.7z.002"
+        self.assertTrue(p1.exists() and p2.exists())
+        p1_del = p1.rename(self.downloads / "AutumnStory.7z.001删")
+        p2_del = p2.rename(self.downloads / "AutumnStory.7z.002删")
+
+        group = extract.archive_group(p1_del)
+        self.assertIsNotNone(group)
+        self.assertEqual(group["parts"], [p1_del, p2_del])
+        ok, message = extract.process_group(self.seven, group, self.config(delete=False), [], [self.downloads])
+        self.assertTrue(ok, message)
+        outputs = list((self.root / "games").glob("Game_*/big.bin"))
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].read_bytes(), source.read_bytes())
+        self.assertTrue(p1_del.exists() and p2_del.exists())
+
+    def test_sfx_wrapping_first_7z_volume_uses_sibling_continuation_volume(self):
+        self.require_seven()
+        # 构造真实分卷 7z（.001 + .002），把 .001 无压缩打包进带假 PE 头的自解压壳，.002 留在同目录。
+        source = self.root / "game_data.bin"
+        source.write_bytes(os.urandom(90_000))
+        split_dir = self.root / "split_src"
+        split_dir.mkdir()
+        code, report = extract.run_7z(self.seven, ["a", "-t7z", "-mx=0", "-v50k", str(split_dir / "StarQuest.7z"), str(source)])
+        self.assertEqual(code, 0, report)
+        vol1 = split_dir / "StarQuest.7z.001"
+        vol2 = split_dir / "StarQuest.7z.002"
+        self.assertTrue(vol1.exists() and vol2.exists())
+
+        # 用无压缩 ZIP 模拟外层自解压载体（和 RAR SFX 无压缩存 .7z.001 具有相同的外层+内层 7z 头结构）
+        outer_zip = self.root / "outer.zip"
+        with zipfile.ZipFile(outer_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(vol1, "StarQuest.7z.001")
+        # 构造最小合法 PE 头（1 个 section，结束于 512 字节处），后面接 outer.zip
+        pe_header = bytearray(512)
+        pe_header[0:2] = b"MZ"
+        struct.pack_into("<I", pe_header, 60, 0x80)
+        pe_header[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", pe_header, 0x80 + 6, 1)    # NumberOfSections = 1
+        struct.pack_into("<H", pe_header, 0x80 + 20, 0)   # SizeOfOptionalHeader = 0
+        # Section 0: RawSize = 256, RawPtr = 256 -> end = 512
+        struct.pack_into("<II", pe_header, 0x80 + 24 + 16, 256, 256)
+
+        sfx_exe = self.downloads / "StarQuest.exe"
+        sfx_exe.write_bytes(bytes(pe_header) + outer_zip.read_bytes())
+        sibling_vol2 = self.downloads / "StarQuest.7z.002"
+        sibling_vol2.write_bytes(vol2.read_bytes())
+
+        group = extract.archive_group(sfx_exe)
+        self.assertIsNotNone(group)
+        self.assertEqual(group["parts"], [sfx_exe, sibling_vol2])
+        self.assertTrue(extract.archive_complete(group))
+        self.assertEqual(importer.first_volume(sibling_vol2)["parts"], [sfx_exe, sibling_vol2])
+
+        state = {}
+        first = extract._scan_once(self.config(delete=False), self.seven, state, {}, {}, force=True)
+        self.assertEqual(first["failed"], 0)
+        outputs = list((self.root / "games").glob("Game_*/game_data.bin"))
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].read_bytes(), source.read_bytes())
+        # delete_archive=False 时外层 .exe 与借用的 .7z.002 都必须完好保留，且再次扫描不能因硬链接刷新 ChangeTime 而重复解压
+        self.assertTrue(sfx_exe.exists() and sibling_vol2.exists())
+        second = extract._scan_once(self.config(delete=False), self.seven, extract.load_state(), {}, {}, force=True)
+        self.assertEqual(second["processed"], 0)
+        self.assertEqual(len(list((self.root / "games").glob("Game_*"))), 1)
+
+    def test_android_archive_with_promo_folder_is_not_published_as_game(self):
+        self.require_seven()
+        inner = self.root / "AZ-StarQuest.zip"
+        with zipfile.ZipFile(inner, "w") as zf:
+            zf.writestr("StarQuest.apk", b"apk-data")
+            zf.writestr("PromoDir/promotion.json", '{"enabled": true}')
+            zf.writestr("PromoDir/laowang.exe", b"MZpromo")
+            zf.writestr("PromoDir/点我安装.bat", "@echo off\n")
+            zf.writestr("说明.txt", "readme")
+        outer = self.downloads / "AZ-StarQuest.zip"
+        with zipfile.ZipFile(outer, "w") as zf:
+            zf.write(inner, inner.name)
+
+        cfg = dict(self.config(delete=False), android="delete")
+        report = extract._scan_once(cfg, self.seven, {}, {}, {}, force=True)
+        self.assertEqual(report["succeeded"], 1)
+        self.assertFalse(list((self.root / "games").glob("Game_*")))
+        self.assertTrue(outer.exists())
+
+    def test_utility_archives_and_tool_directories_are_skipped(self):
+        self.require_seven()
+        import library
+
+        # 1. 独立工具压缩包（Bandizip / MTool）自动解压跳过且保留原包
+        bandizip = self.downloads / "Bandizip.zip"
+        with zipfile.ZipFile(bandizip, "w") as zf:
+            zf.writestr("Bandizip.exe", b"MZ")
+            zf.writestr("bz.exe", b"MZ")
+            zf.writestr("ark.x64.dll", b"dll")
+        mtool = self.downloads / "MTool.zip"
+        with zipfile.ZipFile(mtool, "w") as zf:
+            zf.writestr("Tool/nw.exe", b"MZ")
+            zf.writestr("Tool/nw.dll", b"dll")
+            zf.writestr("Tool/mtoolStartOK", b"1")
+            zf.writestr("Tool/package.json", "{}")
+            zf.writestr("点我打开工具.bat", "@echo off\n")
+
+        report = extract._scan_once(self.config(delete=True), self.seven, {}, {}, {}, force=True)
+        self.assertEqual(report["succeeded"], 2)
+        self.assertFalse(list((self.root / "games").glob("Game_*")))
+        # 即使 delete_archive=True 也不删工具软件原包
+        self.assertTrue(bandizip.exists() and mtool.exists())
+
+        # 1b. 游戏压缩包里顺带附着 MTool 和嵌套游戏包时，绝不能被当成独立 MTool 跳过
+        inner_game = self.root / "SummerMemories.zip"
+        with zipfile.ZipFile(inner_game, "w") as zf:
+            zf.writestr("SummerMemories/Game.exe", b"MZ")
+            zf.writestr("SummerMemories/readme.txt", "real game")
+        bundled = self.downloads / "SummerWithMTool.zip"
+        with zipfile.ZipFile(bundled, "w") as zf:
+            zf.writestr("MTool/Tool/nw.exe", b"MZ")
+            zf.writestr("MTool/Tool/nw.dll", b"dll")
+            zf.writestr("MTool/Tool/mtoolStartOK", b"1")
+            zf.write(inner_game, "SummerMemories.zip")
+        self.assertFalse(extract.archive_is_utility(self.seven, extract.archive_group(bundled), []))
+        ok, msg = extract.process_group(self.seven, extract.archive_group(bundled), self.config(delete=False), [], [self.downloads])
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(list((self.root / "games").glob("Game_*/**/readme.txt"))), 1)
+
+        # 2. 游戏库扫描过滤 MTool（含其 loaders 等子目录）与推广目录
+        tool_dir = self.root / "scan_check" / "MTool" / "Tool"
+        (tool_dir / "loaders").mkdir(parents=True)
+        (tool_dir / "nw.exe").write_bytes(b"MZ")
+        (tool_dir / "nw.dll").write_bytes(b"dll")
+        (tool_dir / "package.json").write_text("{}", encoding="utf-8")
+        (tool_dir / "mtoolStartOK").write_text("1", encoding="utf-8")
+        (tool_dir / "loaders" / "helper.exe").write_bytes(b"MZ")
+        (tool_dir / "loaders" / "helper.dll").write_bytes(b"dll")
+        self.assertIsNone(library.detect_game(tool_dir))
+        self.assertEqual(list(library.find_games(self.root / "scan_check", 4)), [])
+
+        promo_dir = self.root / "scan_check" / "Promo"
+        promo_dir.mkdir(parents=True)
+        (promo_dir / "laowang.exe").write_bytes(b"MZ")
+        (promo_dir / "promotion.json").write_text('{"enabled": true}', encoding="utf-8")
+        (promo_dir / "点我安装.bat").write_text("@echo off\n", encoding="utf-8")
+        self.assertIsNone(library.detect_game(promo_dir))
+        self.assertEqual(list(library.find_games(self.root / "scan_check", 4)), [])
+
+    def test_nested_tmp_disguised_archive_is_extracted_while_download_tmp_is_ignored(self):
+        self.require_seven()
+        # 下载目录里的 .tmp 仍视为未下完文件，不碰
+        downloading = self.downloads / "Downloading.tmp"
+        with zipfile.ZipFile(downloading, "w") as zf:
+            zf.writestr("readme.txt", "downloading")
+        self.assertEqual(extract._scan_once(self.config(delete=False), self.seven, {}, {}, {}, force=True)["processed"], 0)
+        downloading.unlink()
+
+        # 压缩包内解出来的 .tmp 伪装嵌套包应当继续解开
+        inner_tmp = self.root / "StarQuest.tmp"
+        with zipfile.ZipFile(inner_tmp, "w") as zf:
+            zf.writestr("StarQuest/readme.txt", "nested tmp ok")
+        outer = self.downloads / "StarQuest.zip"
+        with zipfile.ZipFile(outer, "w") as zf:
+            zf.write(inner_tmp, inner_tmp.name)
+
+        report = extract._scan_once(self.config(delete=False), self.seven, {}, {}, {}, force=True)
+        self.assertEqual(report["succeeded"], 2)
+        self.assertEqual(report["failed"], 0)
+        outputs = list((self.root / "games").glob("Game_*/readme.txt"))
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(outputs[0].read_text(encoding="utf-8"), "nested tmp ok")

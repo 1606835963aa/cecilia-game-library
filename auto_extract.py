@@ -100,8 +100,21 @@ ARCHIVE_MAGIC = (
     (b"Rar!\x1a\x07", "rar"),
     (b"7z\xbc\xaf\x27\x1c", "7z"),
 )
+EMBEDDED_ARCHIVE_MAGIC = (
+    (b"7z\xbc\xaf\x27\x1c", "7z"),
+    (b"Rar!\x1a\x07", "rar"),
+    (b"PK\x03\x04", "zip"),
+)
+IMAGE_PREFIXES = (
+    b"\xff\xd8\xff",       # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"GIF87a",             # GIF87a
+    b"GIF89a",             # GIF89a
+    b"BM",                 # BMP
+)
+EMBEDDED_SCAN_BYTES = 8 * 1024 * 1024
 # 网盘里常把压缩包改成这些后缀躲审核（比如 .rar 改成 .pdf），只对这些后缀看文件头
-SNIFF_SUFFIXES = {"", ".txt", ".pdf", ".jpg", ".png", ".gif", ".mp4", ".iso", ".img", ".bin"}
+SNIFF_SUFFIXES = {"", ".txt", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".mp4", ".iso", ".img", ".bin"}
 
 PART_RAR = re.compile(r"^(?P<base>.+)\.part\s*(?P<n>\d+)(?P<ext>(?:\.[^.]+)+)$", re.I)
 SEVEN_SPLIT = re.compile(r"^(?P<base>.+)\.(?:zip|rar|7z)\.(?P<n>\d{3})$", re.I)
@@ -344,13 +357,65 @@ def _sibling_parts(parent, predicate):
     return [parent / n for n in sorted(names) if predicate(parent / n)]
 
 
-def archive_group(path):
+def _matching_parts(directories, predicate):
+    """按目录先后收集同名分卷，避免同一卷名在临时目录和下载目录里重复收录。"""
+    found = []
+    seen_dirs = set()
+    seen_names = set()
+    for folder in directories:
+        try:
+            key = str(Path(folder).resolve()).lower()
+        except OSError:
+            key = str(folder).lower()
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        for part in _sibling_parts(Path(folder), predicate):
+            cname = canon(part.name).lower()
+            if cname in seen_names:
+                continue
+            seen_names.add(cname)
+            found.append(part)
+    return found
+
+
+def _exe_companion_volumes(parent, base):
+    """自解压 exe 里装着第 1 卷、旁边单独放着第 2 卷起的分卷（如 xx.exe + xx.7z.002）时一起关联。"""
+    base_low = base.lower()
+    siblings = _sibling_parts(parent, lambda p: p.is_file())
+    by_canon = {canon(p.name).lower(): p for p in siblings}
+    companions = []
+    for ext in (".7z", ".zip", ".rar"):
+        if f"{base_low}{ext}.001" in by_canon:
+            continue
+        pattern = re.compile(r"^" + re.escape(base + ext) + r"\.(\d{3})$", re.I)
+        matched = []
+        for part in siblings:
+            m = pattern.match(canon(part.name))
+            if m and int(m.group(1)) >= 2:
+                matched.append((int(m.group(1)), part))
+        if matched:
+            matched.sort(key=lambda item: item[0])
+            companions.extend(part for _, part in matched)
+    if f"{base_low}.zip" not in by_canon:
+        z_pat = re.compile(r"^" + re.escape(base) + r"\.z(\d{2})$", re.I)
+        z_parts = [(int(m.group(1)), p) for p in siblings if (m := z_pat.match(canon(p.name)))]
+        companions.extend(p for _, p in sorted(z_parts, key=lambda item: item[0]))
+    if f"{base_low}.rar" not in by_canon:
+        r_pat = re.compile(r"^" + re.escape(base) + r"\.r(\d{2})$", re.I)
+        r_parts = [(int(m.group(1)), p) for p in siblings if (m := r_pat.match(canon(p.name)))]
+        companions.extend(p for _, p in sorted(r_parts, key=lambda item: item[0]))
+    return companions
+
+
+def archive_group(path, extra_dirs=(), allow_temp_suffix=False):
     """判断 path 是不是压缩包（或分卷第一份），返回 dict 或 None。"""
     if not path.is_file():
         return None
     name = canon(path.name)
     low = name.lower()
     parent = path.parent
+    search_dirs = (parent, *extra_dirs)
 
     m = PART_RAR.match(name)
     if m and rar_multivolume(path):
@@ -361,7 +426,7 @@ def archive_group(path):
             match = PART_RAR.match(canon(part.name))
             return part.is_file() and match and match.group("base").lower() == base and rar_multivolume(part)
 
-        parts = _sibling_parts(parent, belongs)
+        parts = _matching_parts(search_dirs, belongs)
         parts.sort(key=lambda p: int(PART_RAR.match(canon(p.name)).group("n")))
         return {"trigger": path, "parts": parts, "key": (parent / (base + ".rar")).as_posix().lower(),
                 "name_override": m.group("base"), "rar_parts": True}
@@ -372,8 +437,9 @@ def archive_group(path):
             return None
         base = name[:-4]
         prefix = base.lower() + "."
-        parts = _sibling_parts(parent, lambda p: canon(p.name).lower().startswith(prefix)
-                              and canon(p.name)[len(prefix):].isdigit())
+        parts = _matching_parts(search_dirs, lambda p: p.is_file() and canon(p.name).lower().startswith(prefix)
+                                and canon(p.name)[len(prefix):].isdigit())
+        parts.sort(key=lambda p: int(canon(p.name)[len(prefix):]))
         return {"trigger": path, "parts": parts or [path], "key": (parent / base).as_posix().lower()}
 
     if Z_SPLIT.match(name) or R_SPLIT.match(name):
@@ -382,10 +448,10 @@ def archive_group(path):
     if low.endswith((".zip", ".rar", ".7z")):
         parts = [path]
         if low.endswith(".zip"):
-            parts += _sibling_parts(parent, lambda p: bool(re.fullmatch(re.escape(name[:-4]) + r"\.z\d{2}", canon(p.name), re.I)))
+            parts += _matching_parts(search_dirs, lambda p: p.is_file() and bool(re.fullmatch(re.escape(name[:-4]) + r"\.z\d{2}", canon(p.name), re.I)))
         if low.endswith(".rar"):
-            parts += _sibling_parts(parent, lambda p: bool(re.fullmatch(re.escape(name[:-4]) + r"\.r\d{2}", canon(p.name), re.I)))
-        return {"trigger": path, "parts": sorted(set(parts)), "key": str(parent / name[:-4]).lower()}
+            parts += _matching_parts(search_dirs, lambda p: p.is_file() and bool(re.fullmatch(re.escape(name[:-4]) + r"\.r\d{2}", canon(p.name), re.I)))
+        return {"trigger": path, "parts": sorted(set(parts), key=lambda p: canon(p.name).lower()), "key": str(parent / name[:-4]).lower()}
 
     if low.endswith(".exe"):
         volumes = _sibling_parts(parent, lambda p: bool(re.fullmatch(re.escape(name[:-4]) + r"\.\d+\.sfxv", canon(p.name), re.I)))
@@ -393,30 +459,77 @@ def archive_group(path):
             volumes.sort(key=lambda p: int(re.search(r"\.(\d+)\.sfxv$", canon(p.name), re.I).group(1)))
             return {"trigger": path, "parts": [path, *volumes], "key": str(path).lower(), "sfx": True}
         if executable_archive(path):
-            return {"trigger": path, "parts": [path], "key": str(path).lower()}
+            companions = _exe_companion_volumes(parent, name[:-4])
+            return {"trigger": path, "parts": [path, *companions], "key": str(path).lower()}
 
-    if Path(name).suffix.lower() in SNIFF_SUFFIXES or re.search(r"\.(?:zip|rar|7z)\d+$", low):
+    sniff_suffixes = SNIFF_SUFFIXES | {".tmp"} if allow_temp_suffix else SNIFF_SUFFIXES
+    if Path(name).suffix.lower() in sniff_suffixes or re.search(r"\.(?:zip|rar|7z)\d+$", low):
         kind = sniff_archive(path)
         if kind:
             return {
                 "trigger": path,
                 "parts": [path],
                 "key": str(path).lower(),
-                "name_override": path.stem or path.name,
+                "name_override": Path(name).stem or name,
             }
+    return None
+
+
+def _is_image_head(head):
+    return any(head.startswith(prefix) for prefix in IMAGE_PREFIXES) or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
+
+def _find_earliest_magic(data, magics=EMBEDDED_ARCHIVE_MAGIC, start=0):
+    best_pos = -1
+    best_kind = None
+    for magic, kind in magics:
+        pos = data.find(magic, start)
+        if pos >= 0 and (best_pos < 0 or pos < best_pos):
+            best_pos = pos
+            best_kind = kind
+    return best_pos, best_kind
+
+
+@lru_cache(maxsize=512)
+def _verify_embedded_archive(path, size, version, seven, fallback_kind):
+    if not seven:
+        return None
+    try:
+        _, listing = run_7z(seven, ["l", "-slt", "-sccUTF-8", "-p-", path], timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    kind = re.search(r"^Type = (.+)$", listing, re.M)
+    if kind:
+        name = kind.group(1).strip().lower()
+        if name in ("7z", "zip", "rar", "rar5"):
+            return "rar" if name == "rar5" else name
+        return None
+    if "encrypted archive" in listing.lower() or "wrong password" in listing.lower():
+        return fallback_kind
     return None
 
 
 def sniff_archive(path):
     try:
         with open(path, "rb") as f:
-            head = f.read(8)
+            head = f.read(12)
+            for magic, kind in ARCHIVE_MAGIC:
+                if head.startswith(magic):
+                    return kind
+            if not _is_image_head(head):
+                return None
+            # 图种：图片数据后面直接拼着 7z/rar/zip，扫前 8MB 找到标记后再让 7-Zip 确认。
+            chunk = head + f.read(EMBEDDED_SCAN_BYTES - len(head))
     except OSError:
         return None
-    for magic, kind in ARCHIVE_MAGIC:
-        if head.startswith(magic):
-            return kind
-    return None
+    pos, kind = _find_earliest_magic(chunk, EMBEDDED_ARCHIVE_MAGIC, start=len(head))
+    if pos < 0:
+        return None
+    try:
+        signature = archive_part_signature(path)
+        return _verify_embedded_archive(str(path), signature[1], tuple(signature[2:]), find_seven_zip(load_config()), kind)
+    except OSError:
+        return None
 
 
 def rar_multivolume(path):
@@ -465,81 +578,116 @@ def executable_archive(path):
         return False
 
 
-@lru_cache(maxsize=512)
-def _executable_archive(path, size, version, seven):
-    """先看 PE 末尾附加的数据，再让 7-Zip 确认；普通主程序的资源段不能当压缩包。"""
-    if not seven:
-        return False
+def _pe_overlay_info(path, size=None):
+    """返回 PE 末尾附加压缩数据的 (最早魔数绝对偏移, 格式)；不是自解压结构则返回 (None, None)。"""
     try:
+        if size is None:
+            size = Path(path).stat().st_size
         with open(path, "rb") as file:
             head = file.read(64)
             if len(head) != 64 or not head.startswith(b"MZ"):
-                return False
+                return None, None
             offset = struct.unpack_from("<I", head, 60)[0]
             if offset > size - 24:
-                return False
+                return None, None
             file.seek(offset)
             header = file.read(24)
             if not header.startswith(b"PE\0\0"):
-                return False
+                return None, None
             count = struct.unpack_from("<H", header, 6)[0]
             optional_size = struct.unpack_from("<H", header, 20)[0]
             if not 0 < count <= 96:
-                return False
+                return None, None
             file.seek(offset + 24 + optional_size)
             sections = file.read(count * 40)
             if len(sections) != count * 40:
-                return False
+                return None, None
             end = max(sum(struct.unpack_from("<II", sections, i * 40 + 16)) for i in range(count))
             if end <= 0 or end >= size:
-                return False
+                return None, None
             file.seek(end)
             overlay = file.read(1024 * 1024)
-            if not any(magic in overlay for magic, _ in ARCHIVE_MAGIC):
-                return False
+        pos, kind = _find_earliest_magic(overlay, ARCHIVE_MAGIC)
+        if pos < 0:
+            return None, None
+        return end + pos, kind
+    except (OSError, ValueError, struct.error):
+        return None, None
+
+
+@lru_cache(maxsize=512)
+def _executable_archive(path, size, version, seven):
+    """先看 PE 末尾附加的数据，再让 7-Zip 确认；普通主程序的资源段和常见软件安装包不能当压缩包。"""
+    if not seven:
+        return False
+    try:
+        _, overlay_kind = _pe_overlay_info(path, size)
+        if not overlay_kind:
+            return False
         _, listing = run_7z(seven, ["l", "-slt", "-sccUTF-8", "-p-", path], timeout=20)
         kind = re.search(r"^Type = (.+)$", listing, re.M)
         if kind:
-            return kind.group(1).strip().lower() in ("7z", "zip", "rar", "rar5")
+            if kind.group(1).strip().lower() not in ("7z", "zip", "rar", "rar5"):
+                return False
+            return not listing_is_utility(listing)
         # 文件头也加密时，7-Zip 在填对密码前只报告加密包，不输出格式字段。
         return "encrypted archive" in listing.lower()
     except (OSError, ValueError, struct.error, subprocess.TimeoutExpired):
         return False
 
 
+def _link_or_copy(source, alias):
+    try:
+        os.link(source, alias)
+    except OSError:
+        if shutil.disk_usage(alias.parent).free < source.stat().st_size:
+            raise ValueError("临时空间不足，无法读取分卷压缩包")
+        shutil.copy2(source, alias)
+
+
+@contextmanager
+def _aliased_parts(entries):
+    temporary_root = ROOT / "tmp"
+    alias_root = temporary_root / "archive-read"
+    created_temporary_root = not temporary_root.exists()
+    created_alias_root = not alias_root.exists()
+    aliases = alias_root / uuid4().hex
+    aliases.mkdir(parents=True)
+    try:
+        mapped = []
+        for source, alias_name in entries:
+            alias = aliases / alias_name
+            if alias.exists():
+                raise ValueError(f"分卷文件名冲突，无法合并读取：{alias_name}")
+            _link_or_copy(source, alias)
+            mapped.append(alias)
+        yield mapped
+    finally:
+        if aliases.resolve().parent != alias_root.resolve():
+            raise ValueError("分卷临时目录的位置不正确")
+        shutil.rmtree(aliases)
+        for folder, created in ((alias_root, created_alias_root), (temporary_root, created_temporary_root)):
+            if created:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+
+
 @contextmanager
 def readable_group(group):
-    """临时统一分卷名称或拼接自解压包，原文件只读，整个流程都由 7-Zip 读取。"""
-    if group.get("rar_parts") and any(not re.fullmatch(r".+\.part\d+\.rar", part.name, re.I) for part in group["parts"]):
-        temporary_root = ROOT / "tmp"
-        alias_root = temporary_root / "archive-read"
-        created_temporary_root = not temporary_root.exists()
-        created_alias_root = not alias_root.exists()
-        aliases = alias_root / uuid4().hex
-        aliases.mkdir(parents=True)
-        try:
-            parts = []
-            for part in group["parts"]:
-                number = int(PART_RAR.match(canon(part.name)).group("n"))
-                alias = aliases / f"archive.part{number}.rar"
-                try:
-                    os.link(part, alias)
-                except OSError:
-                    if shutil.disk_usage(aliases).free < part.stat().st_size:
-                        raise ValueError("临时空间不足，无法读取改过名字的分卷")
-                    shutil.copy2(part, alias)
-                parts.append(alias)
+    """临时统一分卷名称、合并跨目录分卷或拼接自解压包，原文件只读，整个流程都由 7-Zip 读取。"""
+    multi_dir = len(group["parts"]) > 1 and len({part.parent.resolve() for part in group["parts"]}) > 1
+    if group.get("rar_parts") and (multi_dir or any(not re.fullmatch(r".+\.part\d+\.rar", part.name, re.I) for part in group["parts"])):
+        entries = [(part, f"archive.part{int(PART_RAR.match(canon(part.name)).group('n'))}.rar") for part in group["parts"]]
+        with _aliased_parts(entries) as parts:
             yield dict(group, trigger=parts[0], parts=parts)
-        finally:
-            if aliases.resolve().parent != alias_root.resolve():
-                raise ValueError("分卷临时目录的位置不正确")
-            shutil.rmtree(aliases)
-            for folder, created in ((alias_root, created_alias_root), (temporary_root, created_temporary_root)):
-                if created:
-                    try:
-                        folder.rmdir()
-                    except OSError:
-                        pass
+        return
+    if not group.get("sfx") and len(group["parts"]) > 1 and (multi_dir or any(part.name != canon(part.name) for part in group["parts"])):
+        entries = [(part, canon(part.name)) for part in group["parts"]]
+        trigger_index = next((idx for idx, part in enumerate(group["parts"]) if part == group["trigger"]), 0)
+        with _aliased_parts(entries) as parts:
+            yield dict(group, trigger=parts[trigger_index], parts=parts)
         return
     if not group.get("sfx"):
         yield group
@@ -667,11 +815,18 @@ def archive_complete(group):
         numbers = [int(PART_RAR.match(canon(part.name)).group("n")) for part in group["parts"]]
         if numbers != list(range(1, len(numbers) + 1)):
             return False
-    if sniff_archive(trigger) != "7z" and not canon(trigger.name).lower().endswith(".exe"):
+    is_exe = canon(trigger.name).lower().endswith(".exe")
+    if is_exe:
+        # 只有外层确实是 7z 自解压包时才按 7z 头校验长度；RAR/ZIP 自解压包里无压缩存着 .7z.001 时不能误判。
+        if not group.get("sfx"):
+            _, overlay_kind = _pe_overlay_info(trigger)
+            if overlay_kind != "7z":
+                return True
+    elif sniff_archive(trigger) != "7z":
         return True
     try:
         with trigger.open("rb") as source:
-            head = source.read(1024 * 1024)
+            head = source.read(2 * 1024 * 1024)
         offset = head.find(b"7z\xbc\xaf\x27\x1c")
         header = head[offset:offset + 32] if offset >= 0 else b""
         if len(header) != 32 or zlib.crc32(header[12:32]) & 0xffffffff != struct.unpack_from("<I", header, 8)[0]:
@@ -819,7 +974,9 @@ def looks_like_zip(path):
             head = f.read(4)
     except OSError:
         return False
-    return head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06")
+    if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"):
+        return True
+    return sniff_archive(path) == "zip"
 
 
 def _read_local_aes_header(fp, info):
@@ -1181,9 +1338,16 @@ def publish_game(staging, dest, title=None):
             pass
 
 
-def delete_group_files(group):
+def delete_group_files(group, allowed_root=None):
     removed = 0
+    root = Path(allowed_root).resolve() if allowed_root is not None else None
     for part in group["parts"]:
+        if root is not None:
+            try:
+                if not part.resolve().is_relative_to(root):
+                    continue
+            except OSError:
+                continue
         try:
             part.unlink()
             removed += 1
@@ -1240,27 +1404,28 @@ def is_application_dir(directory, filenames, dirnames):
     return bool(exes and resources and any(not executable_archive(path) for path in exes))
 
 
-def iter_archives_in(directory):
+def iter_archives_in(directory, extra_volume_dirs=()):
     for dirpath, dirnames, filenames in os.walk(directory):
         if is_application_dir(dirpath, filenames, dirnames):
             dirnames[:] = []
             continue
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("_")]
         for fname in filenames:
-            if is_temp_file(fname):
-                continue
             path = Path(dirpath) / fname
             if clean_name(path).lower() in ("存档", "save", "saves", "savegame", "savegames"):
                 continue
-            group = archive_group(path)
+            # 中转目录里的文件都是已解出的成品，不能把伪装成 .tmp 的嵌套包误当成下载临时文件跳过。
+            group = archive_group(path, extra_dirs=extra_volume_dirs, allow_temp_suffix=True)
             if group:
                 yield group
 
 
-def process_nested(seven, directory, passwords, cfg, depth, watch_roots, progress=None, handled=None, android_archives=None):
+def process_nested(seven, directory, passwords, cfg, depth, watch_roots, progress=None, handled=None,
+                   android_archives=None, extra_volume_dirs=(), staging_root=None):
     handled = handled if handled is not None else set()
     android_archives = android_archives if android_archives is not None else []
-    groups = [g for g in iter_archives_in(directory) if g["key"] not in handled]
+    root_dir = Path(staging_root or directory).resolve()
+    groups = [g for g in iter_archives_in(directory, extra_volume_dirs=extra_volume_dirs) if g["key"] not in handled]
     if depth <= 0:
         return [f"{g['trigger'].name}：已达到套娃层数限制" for g in groups]
     failures = []
@@ -1296,12 +1461,13 @@ def process_nested(seven, directory, passwords, cfg, depth, watch_roots, progres
             continue
         target = organize(staging, parent, group.get("name_override") or clean_name(trigger), parent == directory)
         log(f"  嵌套包已解压：{trigger.name}")
-        # 内层包是外层包里的副本，成品中只留解压后的内容。
-        delete_group_files(group)
+        # 内层包是外层包里的副本，只清理中转目录里的部分，不能误删从下载目录借用的续卷。
+        delete_group_files(group, allowed_root=root_dir)
         if progress:
             progress({"phase": "result", "file": trigger.name, "path": str(trigger), "ok": True, "message": "已解压"})
         failures.extend(process_nested(seven, target if target.is_dir() else parent, hints, cfg, depth - 1,
-                                       watch_roots, progress, handled, android_archives))
+                                       watch_roots, progress, handled, android_archives,
+                                       extra_volume_dirs=extra_volume_dirs, staging_root=root_dir))
     return failures
 
 
@@ -1320,19 +1486,126 @@ def rename_stripped(directory):
                     pass
 
 
+# ---------------------------------------------------------------- 推广残余与常见工具过滤
+ENGINE_FILES = {"unityplayer.dll", "rpg_core.js", "rmmz_core.js", "game.ini"}
+ENGINE_DIRS = {"renpy", "engine"}
+
+
+def _has_engine_markers(names, dirs=()):
+    if names & ENGINE_FILES or set(dirs) & ENGINE_DIRS:
+        return True
+    return any(n.endswith((".pck", ".rgss3a", ".rgss2a", ".rgssad")) for n in names)
+
+
+def _is_promo_dir_files(filenames):
+    """识别论坛附带的推广安装目录（含 promotion.json 且无游戏引擎特征），避免把推广程序当游戏。"""
+    lows = {canon(n).lower() for n in filenames}
+    if "promotion.json" not in lows:
+        return False
+    if _has_engine_markers(lows):
+        return False
+    return "laowang.exe" in lows or any(n.endswith(".bat") for n in lows) or not any(n.endswith(".dll") for n in lows)
+
+
+ARCHIVE_OUTER_EXT = (".zip", ".rar", ".7z", ".001", ".z01", ".r00")
+
+
+def _looks_like_archive_name(name):
+    low = canon(name).lower()
+    return low.endswith(ARCHIVE_OUTER_EXT) or bool(re.search(r"\.(?:zip|rar|7z)\.\d{3}$|\.(?:z|r)\d{2}$", low))
+
+
+def listing_is_utility(text):
+    """识别 7-Zip / Bandizip / WinRAR / 独立 MTool 这类工具包，不把它们当游戏解压。"""
+    entries = parse_listing(text)
+    if not entries:
+        return False
+    names = set()
+    dirs = set()
+    mtool_roots = set()
+    parsed = []
+    for entry in entries:
+        parts = PurePosixPath(entry["path"].replace("\\", "/")).parts
+        if not parts:
+            continue
+        low_parts = tuple(p.lower() for p in parts)
+        low_name = canon(parts[-1]).lower()
+        size = entry.get("size") or 0
+        names.add(low_name)
+        dirs.update(low_parts[:-1])
+        parsed.append((low_parts, low_name, size))
+        if low_name in ("mtoolstartok", "mtool.exe"):
+            mtool_roots.add(low_parts[:-1])
+    if _has_engine_markers(names, dirs):
+        return False
+    has_large_or_archive = any(_looks_like_archive_name(name) or size > 50 * 1024 * 1024 for _, name, size in parsed)
+    if not has_large_or_archive:
+        if {"7z.exe", "7z.dll"}.issubset(names) and ({"7zfm.exe", "7zg.exe", "7-zip.chm"} & names):
+            return True
+        if "bandizip.exe" in names and ({"bz.exe", "ark.x64.dll", "ark.x86.dll"} & names):
+            return True
+        if "winrar.exe" in names and ({"rar.exe", "unrar.exe", "default.sfx"} & names):
+            return True
+    if not mtool_roots and {"nw.dll", "packagev.json"}.issubset(names) and {"gamelib", "gamesavebackup"}.issubset(dirs):
+        for low_parts, low_name, _ in parsed:
+            if low_name == "packagev.json":
+                mtool_roots.add(low_parts[:-1])
+    if mtool_roots and "nw.dll" in names:
+        has_mtool_exe = False
+        for low_parts, low_name, size in parsed:
+            if any(low_parts[:len(root)] == root for root in mtool_roots):
+                if low_name.endswith(".exe"):
+                    has_mtool_exe = True
+                continue
+            # MTool 外部只能有小型启动脚本或说明文件；若有嵌套压缩包、大文件、其他程序或安卓包，则是附带了 MTool 的游戏包。
+            if (low_name.endswith(".exe") or low_name.endswith(ANDROID_EXT)
+                    or _looks_like_archive_name(low_name) or size > 1024 * 1024):
+                return False
+        return has_mtool_exe
+    return False
+
+
+def archive_is_utility(seven, group, passwords):
+    for pwd in [None, *passwords]:
+        ok, out = try_list(seven, group["trigger"], pwd)
+        if not ok:
+            continue
+        return listing_is_utility(out)
+    return False
+
+
+def _has_real_payload(directory):
+    """清掉安卓安装包之后，检查目录里是否还有真正的 PC 游戏内容（不含说明文档和推广目录）。"""
+    for dirpath, _dirnames, filenames in os.walk(directory):
+        if _is_promo_dir_files(filenames):
+            continue
+        for name in filenames:
+            low = canon(name).lower()
+            if not low.endswith(DOC_EXT):
+                return True
+    return False
+
+
 # ---------------------------------------------------------------- 安卓版
 def is_android_file(name):
     return canon(name).lower().endswith(ANDROID_EXT)
 
 
 def archive_is_android(seven, group, passwords):
-    """压缩包里除了说明、广告类小文件，装的全是安卓安装包。"""
+    """压缩包里除了说明、广告、推广类文件，装的全是安卓安装包。"""
     for pwd in [None, *passwords]:
         ok, out = try_list(seven, group["trigger"], pwd)
         if not ok:
             continue
-        names = [canon(PurePosixPath(e["path"].replace("\\", "/")).name).lower() for e in parse_listing(out)]
-        payload = [n for n in names if not n.endswith(DOC_EXT)]
+        by_dir = {}
+        for e in parse_listing(out):
+            pure = PurePosixPath(e["path"].replace("\\", "/"))
+            by_dir.setdefault(str(pure.parent).lower(), []).append(canon(pure.name).lower())
+        payload = []
+        for dir_files in by_dir.values():
+            if _is_promo_dir_files(dir_files):
+                continue
+            payload.extend(n for n in dir_files if not n.endswith(DOC_EXT))
         return bool(payload) and all(n.endswith(ANDROID_EXT) for n in payload)
     return False
 
@@ -1386,16 +1659,19 @@ def divert_android_archive(group, cfg, watch_roots):
 
 
 def sweep_android(directory, watch_roots, cfg):
-    """解压出来的安卓安装包按设置挪走或删掉。"""
+    """解压出来的安卓安装包按设置挪走或删掉，返回处理的数量。"""
     if directory == android_root(cfg) or android_root(cfg) in directory.parents:
-        return
+        return 0
+    handled = 0
     for dirpath, _dirnames, filenames in os.walk(directory):
         for name in filenames:
             if is_android_file(name):
                 try:
                     handle_android_file(Path(dirpath) / name, watch_roots, cfg)
+                    handled += 1
                 except OSError as e:
                     log(f"  安卓版处理失败：{name}：{e}")
+    return handled
 
 
 def output_dir(parent, android_only, watch_roots, cfg):
@@ -1451,19 +1727,30 @@ def process_group(seven, group, cfg, passwords, watch_roots, into=None, progress
         hints = collect_hints(ancestor, hints, recursive=False)
     staging = WORK_DIR / f"_staging_{uuid4().hex}"
     try:
+        android_archives = []
+        failures = []
         with ExitStack() as stack:
-            # 读取期间阻止原文件被写入。分卷临时硬链接清理后，再从同一批句柄取变化信息。
+            # 读取及嵌套借用续卷期间阻止原文件被写入；所有临时硬链接清理后，再从同一批句柄取变化信息。
             sources = [(part, stack.enter_context(archive_handle(part, share=_SHARE_READ | _SHARE_DELETE)))
                        for part in group["parts"]]
             if expected_signature is not None and [archive_part_signature(part, fd) for part, fd in sources] != expected_signature:
                 return False, "压缩包在解压前已变化，稍后再试"
             with readable_group(group) as readable:
-                android_only = archive_is_android(seven, readable, hints)
+                utility_only = into is None and archive_is_utility(seven, readable, hints)
+                android_only = False if utility_only else archive_is_android(seven, readable, hints)
                 divert = android_only and into is None and cfg.get("android") in ("archive", "delete")
-                if not divert:
+                if not utility_only and not divert:
                     ok, note = extract_to_staging(seven, readable, hints, staging)
-            if divert or ok:
+            if not utility_only and not divert and ok:
+                all_pwds = collect_hints(staging, hints)
+                failures = process_nested(seven, staging, all_pwds, cfg, int(cfg.get("nested_depth", 3)),
+                                          [staging], progress, android_archives=android_archives,
+                                          extra_volume_dirs=[parent], staging_root=staging)
+            if utility_only or divert or (ok and not failures):
                 group["processed_signature"] = [archive_part_signature(part, fd) for part, fd in sources]
+        if utility_only:
+            log(f"  这是工具软件，已跳过（保留原文件）：{trigger.name}")
+            return True, "工具软件（已跳过）"
         if divert:
             if divert_android_archive(group, cfg, watch_roots):
                 return True, "安卓版"
@@ -1471,26 +1758,31 @@ def process_group(seven, group, cfg, passwords, watch_roots, into=None, progress
         if not ok:
             log(f"  跳过：{note} —— {trigger.name}")
             return False, note
-        all_pwds = collect_hints(staging, hints)
-        android_archives = []
-        failures = process_nested(seven, staging, all_pwds, cfg, int(cfg.get("nested_depth", 3)),
-                                  [staging], progress, android_archives=android_archives)
         if failures:
             # 全部解开才交给游戏库，内层失败时保留下载区的原包供补密码后重试。
             return False, "里面的压缩包没解开，原包已保留：" + "；".join(failures[:3])
         rename_stripped(staging)
+        staging_root = staging.resolve()
         for inner in android_archives:
             if cfg.get("android") == "delete":
-                delete_group_files(inner)
+                delete_group_files(inner, allowed_root=staging_root)
             else:
                 for part in inner["parts"]:
+                    try:
+                        if not part.resolve().is_relative_to(staging_root):
+                            continue
+                    except OSError:
+                        continue
                     move_to_android(part, [staging], cfg, strip=False)
-        sweep_android(staging, [staging], cfg)
+        swept_android = sweep_android(staging, [staging], cfg)
         remove_empty_dirs(staging)
         title = group.get("name_override") or clean_name(trigger)
         if android_only:
             out_dir = output_dir(parent, True, watch_roots, cfg)
             dest = organize(staging, out_dir, title, True)
+        elif (android_archives or swept_android) and not _has_real_payload(staging):
+            log("  只包含安卓版与附带说明/推广文件，未发布到游戏目录")
+            dest = android_root(cfg)
         elif any(staging.iterdir()):
             dest = publish_game(staging, into if into is not None else games_root(cfg), title)
         else:

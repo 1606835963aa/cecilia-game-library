@@ -230,12 +230,34 @@ def pick_exe(files, preferred):
     return candidates[0] if len(candidates) == 1 else (sorted(candidates, key=len)[0] if candidates else "")
 
 
+def is_utility_or_promo_dir(files, dirs, engine):
+    """过滤 7-Zip / Bandizip / WinRAR / MTool 以及论坛推广安装目录，避免误扫进游戏库。"""
+    file_set = set(files)
+    dir_set = set(dirs)
+    if "mtoolstartok" in file_set or "mtool.exe" in file_set:
+        return True
+    if {"nw.dll", "packagev.json"}.issubset(file_set) and {"gamelib", "gamesavebackup"}.issubset(dir_set):
+        return True
+    if {"7z.exe", "7z.dll"}.issubset(file_set) and bool({"7zfm.exe", "7zg.exe", "7-zip.chm"} & file_set):
+        return True
+    if "bandizip.exe" in file_set and bool({"bz.exe", "ark.x64.dll", "ark.x86.dll"} & file_set):
+        return True
+    if "winrar.exe" in file_set and bool({"rar.exe", "unrar.exe", "default.sfx"} & file_set):
+        return True
+    if "promotion.json" in file_set and not engine:
+        if "laowang.exe" in file_set or any(n.endswith(".bat") for n in file_set) or not any(n.endswith(".dll") for n in file_set):
+            return True
+    return False
+
+
 def detect_game(folder):
     """文件夹是一个游戏就返回识别结果，否则返回 None。"""
     files, dirs = _files_and_dirs(folder)
     if not any(n.endswith(".exe") for n in files):
         return None
     engine, preferred = detect_engine(folder, files, dirs)
+    if is_utility_or_promo_dir(files, dirs, engine):
+        return None
     exe = pick_exe(files, preferred)
     if not exe:
         return None
@@ -270,8 +292,14 @@ def apk_entry(path):
             "engine": "", "exe": "", "suspicious": [], "ad_files": 0}
 
 
+def is_skipped_dir(folder):
+    files, dirs = _files_and_dirs(folder)
+    engine, _ = detect_engine(folder, files, dirs)
+    return is_utility_or_promo_dir(files, dirs, engine)
+
+
 def find_games(root, max_depth):
-    """从监视目录往下找游戏；认出一个游戏后不再往它里面找。"""
+    """从监视目录往下找游戏；认出一个游戏或工具/推广目录后不再往它里面找。"""
     def walk(folder, depth):
         try:
             entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
@@ -286,6 +314,8 @@ def find_games(root, max_depth):
             if not entry.is_dir() or entry.name in SKIP_DIRS or entry.name.startswith("."):
                 continue
             sub = Path(entry.path)
+            if is_skipped_dir(sub):
+                continue
             game = detect_game(sub)
             if game:
                 yield game
