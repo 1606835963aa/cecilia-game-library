@@ -199,6 +199,7 @@ select:focus-visible { box-shadow: 0 0 0 1px var(--blue-soft); outline: 0; }
 .side-item.running { color: var(--green-text); }
 .side-item.missing { opacity: .45; }
 .side-item .thumb { width: 22px; height: 22px; flex: none; border-radius: var(--r-sm); object-fit: cover; object-position: center 15%; background: var(--surface-2); }
+.side-item .thumb.hero-thumb { object-position: center; }
 .side-item .thumb.letter { display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; }
 .side-item .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .side-item .tag { font-size: 11px; color: var(--text-4); }

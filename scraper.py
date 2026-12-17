@@ -135,17 +135,115 @@ SEARCH_VERSION_SUFFIX = re.compile(
     + r"|\s*[\[【(（]\s*" + VERSION_MARKER + r"\s*[:：=]?\s*" + VERSION_NUMBER + r"\s*[\]】)）])"
     + r"(?:[\s_-]+(?:pc|win32|win64|windows|android))?\s*$", re.I,
 )
+SEARCH_LEADING_TAG = re.compile(r"^(?:\[[^\]]{1,40}\]|【[^】]{1,40}】)\s*")
+SEARCH_PLATFORM_PREFIX = re.compile(r"^(?:pc|win(?:32|64)?|windows|android)\s*[-_:]\s*", re.I)
+SEARCH_SITE_CODE_PREFIX = re.compile(
+    r"^[a-z]{2,12}-\d{2,8}(?:[\s_-]+v?\d+(?:\.\d+)+(?:[a-z](?![a-z]))?)?[\s_-]*",
+    re.I,
+)
+SEARCH_PLATFORM_RELEASE_SUFFIX = re.compile(
+    r"[-_\s]+(?:p|pc|win(?:32|64)?|windows|all)[-_\s]+v?\d+(?:\.\d+)+(?:[a-z]\d*)?"
+    r"(?:[-_\s]*(?:complete|final|full|public|patreon|ep\d+|part\d+|p\d+))*\s*$",
+    re.I,
+)
+SEARCH_BUILD_SUFFIX = re.compile(
+    r"(?:\s*[(\[【（]\s*(?:dev|wip|final|full\s*version|complete(?:\s*edition)?|uncensored|censored|"
+    r"patreon(?:\s*edition)?|public(?:\s*release)?|official(?:\s*release)?|mod(?:ded)?|repack|portable|"
+    r"steam\s*rip|汉化版?|中文版?|精翻版?|机翻版?|步兵版?|去码版?)\s*[)\]】）]"
+    r"|\s*[-_]\s*(?:dev|wip|final|full\s*version|complete(?:\s*edition)?|uncensored|censored|"
+    r"patreon|public|repack|portable|汉化版?|中文版?|精翻版?|机翻版?|步兵版?|去码版?))\s*$",
+    re.I,
+)
+CJK_TRAILING_VERSION = re.compile(r"(?<=[\u3040-\u30ff\u4e00-\u9fff])\s*v?\d+(?:\.\d+)+[a-z]?\s*$", re.I)
+INTERNAL_VERSION_TAIL = re.compile(r"[\s_-]+v\d+(?:\.\d+)+\s+.*$", re.I)
+CHAPTER_PACK_SUFFIX = re.compile(
+    r"(?:\s*[-_:]\s*|\s+)(?:chapter|ch\.?|ep(?:isode)?\.?|part|act)\s*\d+.*$", re.I
+)
+GENERIC_EXE_STEMS = frozenset({
+    "game", "nw", "start", "play", "launcher", "index", "app", "client",
+    "main", "run", "unity", "godot", "renpy", "electron", "setup", "bin",
+})
+FALLBACK_SKIP_WORDS = re.compile(
+    r"sprite|sheet|atlas|tileset|tilemap|font|mask|shadow|lightmap|normal|roughness|metallic|"
+    r"noise|lut|particle|effect|fog|cloud|mist|dialogic|phantom_camera",
+    re.I,
+)
 
 
 def search_title(text):
-    """搜索不带下载版本后缀；只有明确的版本标记才去掉，作品名里的数字仍保留。"""
+    """搜索不带下载前后缀与打包版本后缀；只去掉明确标记，作品名里的数字仍保留。"""
     text = (text or "").strip()
-    match = SEARCH_VERSION_SUFFIX.search(text)
-    if match:
-        title = text[:match.start()].rstrip(" _-")
-        if title:
-            return title
+    if not text:
+        return ""
+    for _ in range(4):
+        prev = text
+        for pattern in (SEARCH_LEADING_TAG, SEARCH_PLATFORM_PREFIX, SEARCH_SITE_CODE_PREFIX):
+            candidate = pattern.sub("", text).strip(" _-")
+            if candidate and normalize(candidate):
+                text = candidate
+        for pattern in (SEARCH_BUILD_SUFFIX, SEARCH_PLATFORM_RELEASE_SUFFIX, SEARCH_VERSION_SUFFIX):
+            match = pattern.search(text)
+            if match:
+                candidate = text[:match.start()].rstrip(" _-")
+                if candidate and normalize(candidate):
+                    text = candidate
+        if text == prev:
+            break
     return text
+
+
+def extra_search_terms(text):
+    """主搜索名没命中时的备选清理名（仍须经精确匹配核对，避免错配）。"""
+    base = search_title(text)
+    extras = []
+    for pattern in (CJK_TRAILING_VERSION, INTERNAL_VERSION_TAIL, CHAPTER_PACK_SUFFIX):
+        match = pattern.search(base)
+        if not match:
+            continue
+        candidate = search_title(base[:match.start()].rstrip(" _-"))
+        if candidate and len(normalize(candidate)) >= 2 and normalize(candidate) != normalize(base):
+            extras.append(candidate)
+    return extras
+
+
+def exe_search_term(game):
+    """文件夹名被资源站改乱时，非通用的主程序文件名常保留着更干净的游戏名。"""
+    exe = (game or {}).get("exe") or ""
+    if not exe:
+        return ""
+    stem = Path(exe).stem.strip()
+    if not stem or normalize(stem) in GENERIC_EXE_STEMS:
+        return ""
+    parsed, _ = library.parse_name(stem)
+    cleaned = search_title(parsed)
+    return cleaned if cleaned and normalize(cleaned) not in GENERIC_EXE_STEMS else ""
+
+
+def search_candidates(game, local, twin=None):
+    """按从精确到宽泛的顺序生成去重后的搜索词列表，限制最多 4 个避免拖慢后台队列。"""
+    raw_primary = [twin and twin.get("name"), local.get("name"), game.get("name")]
+    raw_fallback = [local.get("alt_name"), exe_search_term(twin or game)]
+    ordered = []
+    seen = set()
+
+    def add(term):
+        cleaned = search_title(term)
+        key = normalize(cleaned)
+        if cleaned and key and key not in seen:
+            seen.add(key)
+            ordered.append(cleaned)
+
+    for item in raw_primary:
+        if item:
+            add(item)
+    for item in raw_fallback:
+        if item:
+            add(item)
+    for item in raw_primary:
+        if item:
+            for extra in extra_search_terms(item):
+                add(extra)
+    return ordered[:4]
 
 
 def version_fields(title="", description="", page=""):
@@ -266,8 +364,37 @@ def read_rpa(path):
     return found
 
 
+def renpy_options(folder):
+    """从 game/options.rpy 读取游戏真名、打包名与窗口图标路径（不运行任何脚本）。"""
+    opts = Path(folder) / "game" / "options.rpy"
+    info = {"name": None, "alt_name": "", "window_icon": ""}
+    if not opts.is_file():
+        return info
+    try:
+        if opts.stat().st_size > 256 * 1024:
+            return info
+        text = opts.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return info
+    m_name = re.search(r'^\s*define\s+config\.name\s*=\s*(?:_\()?\s*["\']([^"\']+)["\']', text, re.M)
+    if m_name:
+        val = m_name.group(1).strip()
+        if val and val.lower() not in ("ren'py", "renpy"):
+            info["name"] = val
+    m_build = re.search(r'^\s*define\s+build\.name\s*=\s*["\']([^"\']+)["\']', text, re.M)
+    if m_build:
+        val = library.split_camel(m_build.group(1).replace("_", " ")).strip(" -._")
+        if val and val.lower() not in ("ren'py", "renpy"):
+            info["alt_name"] = val
+    m_icon = re.search(r'^\s*define\s+config\.window_icon\s*=\s*["\']([^"\']+)["\']', text, re.M)
+    if m_icon:
+        info["window_icon"] = m_icon.group(1).strip().lstrip("/")
+    return info
+
+
 def renpy_info(folder):
     game_dir = folder / "game"
+    opts = renpy_options(folder)
     images = {}
     for rpa in sorted(game_dir.glob("*.rpa")):
         try:
@@ -278,7 +405,7 @@ def renpy_info(folder):
         if path.suffix.lower() in IMAGE_EXT and "cache" not in path.parts:
             label = path.relative_to(game_dir).as_posix()
             images[label] = file_candidate(path, label)
-    return None, list(images.values())
+    return opts["name"], list(images.values())
 
 
 GODOT_IMPORTED = re.compile(r"(?:\.godot/imported|\.import)/(.+?)-[0-9a-f]{32}\.(?:ctex|stex)$")
@@ -362,7 +489,15 @@ def godot_project_name(data):
     return None
 
 
-def godot_texture(path, offset, size, label):
+def _godot_head_size(head):
+    if len(head) >= 16 and head[:4] == b"GST2":
+        return struct.unpack_from("<II", head, 8)
+    if len(head) >= 10 and head[:4] == b"GDST":
+        return (struct.unpack_from("<H", head, 4)[0], struct.unpack_from("<H", head, 8)[0])
+    return None
+
+
+def godot_texture(path, offset, size, label, head=None):
     """Godot 导入后的图片（.ctex / .stex）里面包着一张完整的 png 或 webp。"""
 
     def read(n=None):
@@ -376,13 +511,13 @@ def godot_texture(path, offset, size, label):
         return b""
 
     cand = Candidate(label, size, read)
-    with open(path, "rb") as f:
-        f.seek(offset)
-        head = f.read(16)
-    if head[:4] == b"GST2":
-        cand.size = struct.unpack_from("<II", head, 8)
-    elif head[:4] == b"GDST":
-        cand.size = (struct.unpack_from("<H", head, 4)[0], struct.unpack_from("<H", head, 8)[0])
+    if head is None:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            head = f.read(16)
+    dims = _godot_head_size(head)
+    if dims:
+        cand.size = dims
     return cand
 
 
@@ -391,27 +526,42 @@ def godot_info(folder, exe):
     if not pck:
         return None, []
     entries = read_pck(pck, start)
+    addon_names = {
+        Path(res[:-7]).name.lower()
+        for res, _, _ in entries
+        if res.lower().startswith("addons/") and res.lower().endswith(".import")
+    }
     name, images = None, []
     with open(pck, "rb") as f:
         for res, offset, size in entries:
             if res == "project.binary":
                 f.seek(offset)
                 name = godot_project_name(f.read(size))
+                continue
             m = GODOT_IMPORTED.search(res)
-            if m and m.group(1).lower().endswith(IMAGE_EXT) and (HERO_WORDS.search(m.group(1)) or LOGO_WORDS.search(m.group(1))):
-                images.append(godot_texture(pck, offset, size, m.group(1)))
+            if not m:
+                continue
+            label = m.group(1)
+            if not label.lower().endswith(IMAGE_EXT) or label.lower() in addon_names:
+                continue
+            is_keyword = bool(HERO_WORDS.search(label) or LOGO_WORDS.search(label))
+            if not is_keyword and (size < 50_000 or SKIP_WORDS.search(label) or FALLBACK_SKIP_WORDS.search(label)):
+                continue
+            f.seek(offset)
+            head = f.read(16)
+            if not is_keyword:
+                dims = _godot_head_size(head)
+                if not dims or dims[0] < 960 or not 1.3 <= dims[0] / max(dims[1], 1) <= 2.4:
+                    continue
+            images.append(godot_texture(pck, offset, size, label, head=head))
     return name, images
 
 
-def rpgmaker_mv_info(folder):
-    base = folder / "www" if (folder / "www").is_dir() else folder
-    try:
-        system = json.loads((base / "data" / "System.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None, []
-    key = bytes.fromhex(system.get("encryptionKey") or "") if system.get("hasEncryptedImages") else b""
+def _rpgmaker_candidates(directory, key, prefix):
     images = []
-    for path in sorted((base / "img" / "titles1").glob("*")):
+    if not directory.is_dir():
+        return images
+    for path in sorted(directory.glob("*")):
         suffix = path.suffix.lower()
         if suffix not in (".png", ".rpgmvp", ".png_"):
             continue
@@ -425,7 +575,20 @@ def rpgmaker_mv_info(folder):
                 data = bytes(b ^ key[i % len(key)] for i, b in enumerate(data[:16])) + data[16:]
             return data
 
-        images.append(Candidate(f"titles1/{path.stem}", path.stat().st_size, read))
+        images.append(Candidate(f"{prefix}/{path.stem}", path.stat().st_size, read))
+    return images
+
+
+def rpgmaker_mv_info(folder):
+    base = folder / "www" if (folder / "www").is_dir() else folder
+    try:
+        system = json.loads((base / "data" / "System.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None, []
+    key = bytes.fromhex(system.get("encryptionKey") or "") if system.get("hasEncryptedImages") else b""
+    images = _rpgmaker_candidates(base / "img" / "titles1", key, "titles1")
+    if not images:
+        images = _rpgmaker_candidates(base / "img" / "titles2", key, "titles2")
     return (system.get("gameTitle") or "").strip() or None, images
 
 
@@ -453,6 +616,16 @@ def unity_info(folder):
     return None, ""
 
 
+def opaque_ratio(img):
+    """计算不透明像素占比，用于排除透明立绘、雾效图层和纯文字叠加层。"""
+    if img.mode not in ("RGBA", "LA", "P"):
+        return 1.0
+    alpha = img.convert("RGBA").getchannel("A")
+    hist = alpha.histogram()
+    total = sum(hist)
+    return sum(hist[240:]) / total if total else 0.0
+
+
 def pick_hero(images):
     """挑一张当横幅大图：横版、够大、细节够多（纯色背景压缩后很小），文件名像主菜单背景的优先。"""
     best, best_score = None, None
@@ -468,6 +641,49 @@ def pick_hero(images):
     return best.image() if best else None
 
 
+def pick_fallback_hero(images):
+    """没有标准标题图时，从游戏内挑一张最大的不透明横版实景大图兜底。"""
+    candidates = [
+        c for c in images
+        if c.nbytes >= 50_000 and not SKIP_WORDS.search(c.label) and not FALLBACK_SKIP_WORDS.search(c.label)
+    ]
+    candidates.sort(key=lambda c: c.nbytes, reverse=True)
+    landscape = []
+    for c in candidates[:60]:
+        w, h = c.probe()
+        if w >= 960 and 1.3 <= w / max(h, 1) <= 2.4 and c.nbytes / (w * h) >= 0.08:
+            landscape.append(c)
+            if len(landscape) >= 12:
+                break
+    for c in landscape:
+        img = c.image()
+        if img is not None and opaque_ratio(img) >= 0.95:
+            return img
+    return None
+
+
+def pick_rpgmaker_hero(images):
+    """RPG Maker MV/MZ 标题图：titles1 直接选最大图；titles2 里过滤透明按钮/立绘，只选不透明背景。"""
+    if not images:
+        return None
+    if images[0].label.startswith("titles1/"):
+        return max((c.image() for c in images), key=lambda i: i.width if i else 0, default=None)
+    # titles2 常混有按钮和分层立绘：优先名字含 background/title 的大体积不透明横版图。
+    ranked = sorted(
+        (c for c in images if not SKIP_WORDS.search(c.label)),
+        key=lambda c: (bool(HERO_WORDS.search(c.label.split("/", 1)[-1])), c.nbytes),
+        reverse=True,
+    )
+    for c in ranked[:16]:
+        img = c.image()
+        if img is None:
+            continue
+        w, h = img.size
+        if w >= 640 and 1.2 <= w / max(h, 1) <= 2.6 and opaque_ratio(img) >= 0.85:
+            return img
+    return None
+
+
 def pick_logo(images):
     """挑一张透明底的 Logo，大的优先。"""
     for c in sorted((c for c in images if LOGO_WORDS.search(c.label) and not SKIP_WORDS.search(c.label)),
@@ -481,16 +697,37 @@ def pick_logo(images):
     return None
 
 
+def pick_renpy_icon(folder, images):
+    """如果 Ren'Py 的窗口图标只打包在 .rpa 里，也一并提出来给游戏当小图标。"""
+    opts = renpy_options(folder)
+    wanted = []
+    if opts["window_icon"]:
+        wanted.append(opts["window_icon"].lower())
+    wanted.extend(f"gui/window_icon{ext}" for ext in IMAGE_EXT)
+    by_label = {c.label.lower(): c for c in images}
+    for key in wanted:
+        cand = by_label.get(key)
+        if not cand:
+            continue
+        img = cand.image()
+        if img is not None and min(img.size) >= 32 and not library.is_engine_icon_image(img):
+            return img
+    return None
+
+
 def local_info(game):
-    """从游戏文件里找真名、横幅大图和 Logo。"""
-    result = {"name": None, "developer": "", "hero": None, "logo": None}
+    """从游戏文件里找真名、横幅大图、Logo 和内置小图标。"""
+    result = {"name": None, "alt_name": "", "developer": "", "hero": None, "logo": None, "icon": None}
     folder = library.to_abs(game["path"])
     if game["platform"] != "PC" or not folder.is_dir():
         return result
     engine = game["engine"]
     try:
         if engine == "Ren'Py":
+            opts = renpy_options(folder)
+            result["alt_name"] = opts["alt_name"]
             name, images = renpy_info(folder)
+            result["icon"] = pick_renpy_icon(folder, images)
         elif engine == "Godot":
             name, images = godot_info(folder, game["exe"])
         elif engine == "RPG Maker MV/MZ":
@@ -506,9 +743,10 @@ def local_info(game):
         return result
     result["name"] = name
     if engine.startswith("RPG Maker MV"):
-        result["hero"] = max((c.image() for c in images), key=lambda i: i.width if i else 0, default=None)
+        result["hero"] = pick_rpgmaker_hero(images)
+        result["logo"] = pick_logo(images) if images and images[0].label.startswith("titles2/") else None
     else:
-        result["hero"] = pick_hero(images)
+        result["hero"] = pick_hero(images) or pick_fallback_hero(images)
         result["logo"] = pick_logo(images)
     return result
 
@@ -1048,18 +1286,27 @@ def apply(game_id, meta, local):
             name = ""
         if "-custom" not in (game[kind] or ""):
             fields[kind] = name
-    # 没有图标或只有引擎默认图标时用官网图标，游戏自己的图标仍然保留。
+    # 没有图标或只有引擎默认图标时：先用游戏内置图标（如 .rpa 里的窗口图标），否则用官网图标。
     site_icon = f"{game_id}-site-icon.png"
+    game_icon = f"{game_id}-game-icon.png"
     current = library.get_game(game_id) or game
     current_icon = current["icon"] or ""
     if can_update_site_icon(current):
-        if images["icon"] is not None:
-            fields["icon"] = library.save_image(images["icon"], site_icon, "icon")
+        local_icon = local.get("icon")
+        site_img = images["icon"]
+        if local_icon is not None and (site_img is None or min(local_icon.size) > min(site_img.size)):
+            fields["icon"] = library.save_image(local_icon, game_icon, "icon")
+        elif site_img is not None:
+            fields["icon"] = library.save_image(site_img, site_icon, "icon")
         elif (current_icon == site_icon and not urls["icon"]
               and (meta.get("source"), meta.get("id")) != (game["meta_source"], game["meta_id"])):
             (library.COVER_DIR / site_icon).unlink(missing_ok=True)
             native_icon = f"{game_id}-icon.png"
-            fields["icon"] = native_icon if (library.COVER_DIR / native_icon).is_file() else ""
+            fields["icon"] = (
+                game_icon if (library.COVER_DIR / game_icon).is_file()
+                else native_icon if (library.COVER_DIR / native_icon).is_file()
+                else ""
+            )
     if not keep_shots:
         fields["screenshots"] = [library.save_image(img, f"{game_id}-shot{i}.jpg", "shot") for i, img in enumerate(shots)]
     fields.update(
@@ -1081,7 +1328,7 @@ def apply(game_id, meta, local):
 def local_for(game):
     """游戏文件里的资料。安卓版的 apk 读不了，借同一个游戏 PC 版的。返回 (资料, PC 版)。"""
     if game["is_wishlist"]:
-        return {"name": game["name"], "hero": None, "logo": None}, None
+        return {"name": game["name"], "alt_name": "", "developer": "", "hero": None, "logo": None, "icon": None}, None
     twin = library.find_twin(game) if game["platform"] != "PC" else None
     return local_info(twin or game), twin
 
@@ -1101,7 +1348,6 @@ def auto_scrape(game_id, online=True):
         apply(game_id, meta, local_for(game)[0])
         return "愿望单资料和版本已更新", True
     local, twin = local_for(game)
-    names = [twin and twin["name"], local["name"], game["name"]]
     meta, reachable = None, True
     source = game["meta_source"]
     if online and source in DETAILS and game["meta_id"]:
@@ -1121,7 +1367,7 @@ def auto_scrape(game_id, online=True):
         except Exception:
             reachable = False
     if online and not meta:
-        terms = list(dict.fromkeys(search_title(t) for t in names if t and normalize(search_title(t))))
+        terms = search_candidates(game, local, twin)
         for term in terms:
             results, errors = search(term, developer=local.get("developer") or game.get("developer") or "")
             reachable = reachable and not errors
@@ -1141,7 +1387,9 @@ def auto_scrape(game_id, online=True):
         return "已停止更新，保留手动清除的结果", True
     if online and not meta:
         library.set_meta(game_id, {"scraped": 0, "scrape_status": "unmatched" if reachable else "error"})
-    found = "、".join(k for k, v in (("名字", local["name"]), ("背景图", local["hero"]), ("Logo", local["logo"])) if v)
+    found = "、".join(
+        k for k, v in (("名字", local["name"]), ("背景图", local["hero"]), ("Logo", local["logo"]), ("小图标", local.get("icon"))) if v
+    )
     if meta:
         return f"在 {SOURCE_LABELS[meta['source']]} 上找到「{meta['title']}」", reachable
     return (f"网上没找到，从游戏文件里取了{found}" if found else "网上和游戏文件里都没找到资料"), reachable

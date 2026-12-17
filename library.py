@@ -65,19 +65,31 @@ EXTRA_COLUMNS = {
 META_FIELDS = {"name", "cover", "hero", "logo", "screenshots", "description", "developer", "released",
                "genres", "meta_source", "meta_id", "scraped", "scrape_status", "icon"}
 IMAGE_SIZES = {"cover": (900, 1350), "hero": (2560, 1440), "logo": (1200, 600), "shot": (1600, 900), "icon": (256, 256)}
-# Ren'Py runtime/renpy_icon.ico、Godot platform/windows/godot.ico 的各尺寸默认图标。
+# 引擎默认图标（Ren'Py、Godot、NW.js、RPG Maker MV/MZ）各尺寸像素指纹。
 ENGINE_ICON_HASHES = frozenset({
+    # Ren'Py runtime/renpy_icon.ico (16/32/48/256)
     "c0033ec048d689fa8d5bef11368ae713debabf6cce7eee1571b37158fbbbfbcc",
     "a1d97903ccbce2179f0f2b9ab7c759995e4b116ad82749183fe44bde36925a2c",
     "d9b5bcac59ea25761572abd2d17584502ac48a5ad11a5dea2482feae57beadfc",
     "a4588207125c073bbb9b11c2f1b9e9c01af5bbc305d3ab2aee9d090898958c90",
+    # Godot platform/windows/godot.ico (16/32/48/64/128/256)
     "03aed84a38bc4ba45ea3cb11b99720a8e00183a6b21974a71e5d75aa45ca77a5",
     "aeae826cd91c376b20e26057781375098908a143ca28f5dbf351a1220ae40970",
     "2e3dc4c67d483209cc1b0b3fc30cd1403a2e76c2b1cb8d4ee36bf1c6e1942e56",
     "8f8003c39fa54d88d74677060866e312a89089b31de8c20924bebcd3ee4eb547",
     "0fadc037481d7202841d179f26fe15d77cce1fad4ba697875a6e3ab22b800e20",
     "2807032f439f514405cc2ca624b8c6b6d82af93afc08ba3dd861b052289a4e7e",
+    # NW.js 默认灰蓝指南针图标 (256)
+    "7665bd7c6e9bd04bf2614e31fd18a44c15663110d4d1fa46dfcb2340741c7ecb",
+    # RPG Maker MV 默认主程序图标 (16/32/256) 与 icon/icon.png (128)
+    "61b7be7cd4323e2b693a17cb64fe5c7f4e377432437634b1c84f73431f7925b5",
+    "820cd5f987ed92624eb9c6594364496e96ff9770fe757f157b32c48b6d0c06ce",
+    "6bc6422fd6e87b5b23d069fa562fee94e3a835529847224c19bd3b1aaa238c79",
+    "12edb0fe10ac3ee1a4c990ed96bb432c83c6dd708d68225966c773811afc80fe",
+    # RPG Maker MZ 默认 icon/icon.png (128)
+    "ce3295aa7bedddc978b7a251b34a57e6afbc775a3749232f154d73aa62c2b211",
 })
+_engine_icon_cache = {}
 
 
 # ---------------------------------------------------------------- 数据库
@@ -201,6 +213,23 @@ def _files_and_dirs(folder):
     return files, dirs
 
 
+def has_embedded_pck(path):
+    """单文件 Godot 导出会把 .pck 拼在 .exe 末尾，最后 4 字节与资源包开头都是 GDPC。"""
+    try:
+        size = path.stat().st_size
+        if size < 28:
+            return False
+        with open(path, "rb") as f:
+            f.seek(-12, 2)
+            pck_size, magic = struct.unpack("<Q4s", f.read(12))
+            if magic != b"GDPC" or pck_size < 16 or pck_size + 12 > size:
+                return False
+            f.seek(size - 12 - pck_size)
+            return f.read(4) == b"GDPC"
+    except OSError:
+        return False
+
+
 def detect_engine(folder, files, dirs):
     exe_stems = {Path(n).stem.lower(): files[n] for n in files if n.endswith(".exe")}
     if "renpy" in dirs and "game" in dirs:
@@ -219,6 +248,13 @@ def detect_engine(folder, files, dirs):
         return "Unreal", []
     if "nw.dll" in files and "package.json" in files:
         return "HTML (NW.js)", []
+    embedded_godot = [
+        files[n] for n in sorted(files)
+        if n.endswith(".exe") and not JUNK_EXE.search(n) and not ENGINE_HELPERS.match(n)
+        and has_embedded_pck(folder / files[n])
+    ]
+    if embedded_godot:
+        return "Godot", embedded_godot
     return "", []
 
 
@@ -401,20 +437,141 @@ def ensure_normal_integrity(folder, exe):
 
 
 # ---------------------------------------------------------------- 封面
+def _icon_pixel_hash(image):
+    from PIL import Image
+
+    # 透明区域的隐藏颜色可能不同，合成到同一底色后再比对。
+    background = Image.new("RGBA", image.size, "white")
+    pixels = Image.alpha_composite(background, image.convert("RGBA")).convert("RGB")
+    return hashlib.sha256(pixels.tobytes()).hexdigest()
+
+
+def is_engine_icon_image(image):
+    if image.width != image.height or image.width not in (16, 32, 48, 64, 128, 256):
+        return False
+    return _icon_pixel_hash(image) in ENGINE_ICON_HASHES
+
+
 def is_engine_icon(name):
     """只认像素一致的引擎默认图标，不能仅凭引擎名称替换游戏自己的图标。"""
+    if not name:
+        return False
+    path = COVER_DIR / name
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _engine_icon_cache.get(key)
+    if cached is not None:
+        return cached
     from PIL import Image
 
     try:
-        with Image.open(COVER_DIR / name) as image:
-            if image.width != image.height or image.width not in (16, 32, 48, 64, 128, 256):
-                return False
-            # 透明区域的隐藏颜色可能不同，合成到同一底色后再比对。
-            background = Image.new("RGBA", image.size, "white")
-            pixels = Image.alpha_composite(background, image.convert("RGBA")).convert("RGB")
-            return hashlib.sha256(pixels.tobytes()).hexdigest() in ENGINE_ICON_HASHES
+        with Image.open(path) as image:
+            result = is_engine_icon_image(image)
     except (OSError, ValueError, Image.DecompressionBombError):
+        result = False
+    if len(_engine_icon_cache) > 2048:
+        _engine_icon_cache.clear()
+    _engine_icon_cache[key] = result
+    return result
+
+
+def _safe_subpath(root, rel):
+    if not rel or not isinstance(rel, str):
+        return None
+    try:
+        root_resolved = Path(root).resolve()
+        target = (root_resolved / rel.strip()).resolve()
+    except OSError:
+        return None
+    if root_resolved not in target.parents or not target.is_file():
+        return None
+    return target
+
+
+def find_engine_icon_candidates(folder, engine=""):
+    """查找 RPG Maker / NW.js 与 Ren'Py 在游戏目录中声明的真实窗口图标文件。"""
+    folder = Path(folder)
+    candidates = []
+    if engine in ("RPG Maker MV/MZ", "HTML (NW.js)", ""):
+        for pkg_dir in (folder, folder / "www"):
+            pkg = pkg_dir / "package.json"
+            if pkg.is_file():
+                try:
+                    if pkg.stat().st_size <= 64 * 1024:
+                        data = json.loads(pkg.read_text(encoding="utf-8-sig", errors="replace"))
+                        win_icon = (data.get("window") or {}).get("icon") if isinstance(data, dict) else ""
+                        hit = _safe_subpath(pkg_dir, win_icon)
+                        if hit:
+                            candidates.append(hit)
+                except (OSError, ValueError):
+                    pass
+        for rel in ("www/icon/icon.png", "icon/icon.png"):
+            hit = _safe_subpath(folder, rel)
+            if hit:
+                candidates.append(hit)
+    if engine in ("Ren'Py", "") and (folder / "game").is_dir():
+        opts = folder / "game" / "options.rpy"
+        if opts.is_file():
+            try:
+                if opts.stat().st_size <= 256 * 1024:
+                    text = opts.read_text(encoding="utf-8", errors="replace")
+                    m = re.search(r'^\s*define\s+config\.window_icon\s*=\s*["\']([^"\']+)["\']', text, re.M)
+                    if m:
+                        hit = _safe_subpath(folder / "game", m.group(1))
+                        if hit:
+                            candidates.append(hit)
+            except OSError:
+                pass
+        for base in ("game/gui/window_icon", "window_icon"):
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                hit = _safe_subpath(folder, base + ext)
+                if hit:
+                    candidates.append(hit)
+    return list(dict.fromkeys(candidates))
+
+
+def extract_engine_icon(folder, out_path, engine=""):
+    """从游戏自带的引擎窗口图标文件中挑一张非默认图标，缩放到合适大小存成 png。"""
+    try:
+        from PIL import Image
+    except ImportError:
         return False
+    for path in find_engine_icon_candidates(folder, engine):
+        try:
+            with Image.open(path) as image:
+                image.load()
+                if min(image.width, image.height) < 32 or is_engine_icon_image(image):
+                    continue
+                img = image.convert("RGBA")
+                img.thumbnail(IMAGE_SIZES["icon"])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                img.save(out_path, "PNG", optimize=True)
+                return True
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+    return False
+
+
+def pick_local_icon(game_id, folder, exe, engine="", current_icon=""):
+    """优先保留自定义主程序图标；若无图标或只有引擎默认图标，则改用游戏目录自带的窗口图标。"""
+    folder = Path(folder)
+    exe_name = f"{game_id}-icon.png"
+    game_name = f"{game_id}-game-icon.png"
+    # 旧记录主程序未变且当前是引擎默认图标时，只尝试升级为游戏自带图标，不重复读写原文件。
+    if current_icon == exe_name and (COVER_DIR / exe_name).is_file() and is_engine_icon(exe_name):
+        if extract_engine_icon(folder, COVER_DIR / game_name, engine):
+            return game_name
+        return ""
+    exe_ok = bool(exe and extract_icon(folder / exe, COVER_DIR / exe_name))
+    if exe_ok and not is_engine_icon(exe_name):
+        (COVER_DIR / game_name).unlink(missing_ok=True)
+        return exe_name
+    if extract_engine_icon(folder, COVER_DIR / game_name, engine):
+        return game_name
+    return exe_name if exe_ok else ""
 
 
 def extract_icon(exe_path, out_path):
@@ -456,21 +613,26 @@ def extract_icon(exe_path, out_path):
 CUSTOM_IMAGE_KINDS = ("cover", "hero")
 
 
-def refresh_icon(conn, game_id, folder, exe):
-    """按当前主程序重新取图标。"""
-    name = f"{game_id}-icon.png"
-    if exe and extract_icon(folder / exe, COVER_DIR / name):
+def refresh_icon(conn, game_id, folder, exe, engine=""):
+    """按当前主程序与引擎窗口图标重新取图标。"""
+    name = pick_local_icon(game_id, folder, exe, engine)
+    if name:
         conn.execute("UPDATE games SET icon=? WHERE id=?", (name, game_id))
 
 
 def refresh_icons_outside_lock(tasks):
-    """在数据库锁外提取主程序图标，完成后短时间加锁写回，避免扫描和导入阻塞界面。"""
+    """在数据库锁外提取主程序和引擎图标，完成后短时间加锁写回，避免扫描和导入阻塞界面。"""
     updated = []
-    for game_id, folder, exe in tasks:
-        if not exe:
+    for task in tasks:
+        if len(task) == 3:
+            game_id, folder, exe = task
+            engine, current_icon = "", ""
+        else:
+            game_id, folder, exe, engine, current_icon = task
+        if not exe and not engine:
             continue
-        name = f"{game_id}-icon.png"
-        if extract_icon(Path(folder) / exe, COVER_DIR / name):
+        name = pick_local_icon(game_id, folder, exe, engine, current_icon)
+        if name and name != current_icon:
             updated.append((name, game_id))
     if updated:
         with _db_lock, connect() as conn:
@@ -577,17 +739,27 @@ def scan(full=False):
                     check_integrity=rel not in checked_integrity, extract_icon_now=False,
                 )
                 added_ids.append(gid)
-                icon_tasks.append((gid, g["path"], g["exe"]))
+                icon_tasks.append((gid, g["path"], g["exe"], g["engine"], ""))
                 continue
             updates = {"missing": 0, "suspicious": extras[0], "ad_files": extras[1]}
             if not row["exe_locked"] and row["exe"] != g["exe"]:
                 updates.update(exe=g["exe"], engine=g["engine"])
+            elif not row["engine"] and g["engine"]:
+                updates["engine"] = g["engine"]
             if full:
                 updates["size_bytes"] = prepared_sizes.get(rel, row["size_bytes"])
             sets = ", ".join(f"{k}=?" for k in updates)
             conn.execute(f"UPDATE games SET {sets} WHERE id=?", (*updates.values(), row["id"]))
-            if "exe" in updates or (full and not row["icon"]):
-                icon_tasks.append((row["id"], g["path"], updates.get("exe", row["exe"])))
+            cur_icon = row["icon"] or ""
+            cur_exe = updates.get("exe", row["exe"])
+            cur_engine = updates.get("engine", row["engine"])
+            if "exe" in updates:
+                icon_tasks.append((row["id"], g["path"], cur_exe, cur_engine, ""))
+            elif "-custom" not in cur_icon and "-site-icon" not in cur_icon:
+                if (full and not cur_icon) or ("engine" in updates and not cur_icon) or (
+                    cur_icon and (not (COVER_DIR / cur_icon).is_file() or is_engine_icon(cur_icon))
+                ):
+                    icon_tasks.append((row["id"], g["path"], cur_exe, cur_engine, cur_icon))
 
         missing = 0
         for rel, row in existing.items():
@@ -611,7 +783,7 @@ def insert_game(conn, g, exe_locked=False, *, size_bytes=None, check_integrity=T
          json.dumps(g["suspicious"], ensure_ascii=False), g["ad_files"], size_bytes, now_str()),
     )
     if extract_icon_now:
-        refresh_icon(conn, cur.lastrowid, g["path"], g["exe"])
+        refresh_icon(conn, cur.lastrowid, g["path"], g["exe"], g["engine"])
     return cur.lastrowid
 
 
@@ -649,7 +821,7 @@ def add_game(path, exe=""):
             return row["id"], False
         gid = insert_game(conn, g, exe_locked=bool(exe), size_bytes=size_bytes,
                           check_integrity=False, extract_icon_now=False)
-    refresh_icons_outside_lock([(gid, g["path"], g["exe"])])
+    refresh_icons_outside_lock([(gid, g["path"], g["exe"], g["engine"], "")])
     return gid, True
 
 
@@ -806,6 +978,7 @@ def list_games(running=None, *, unlocked_groups=None):
         g["screenshots"] = json.loads(g["screenshots"] or "[]")
         g["version_history"] = json.loads(g["version_history"] or "[]")
         g["running_seconds"] = running.get(g["id"])
+        g["icon_default"] = bool(g["icon"] and is_engine_icon(g["icon"]))
         games.append(g)
     return games
 
@@ -862,7 +1035,7 @@ def set_exe(game_id, exe_rel):
     rel = str(target.relative_to(folder))
     with _db_lock, connect() as conn:
         conn.execute("UPDATE games SET exe=?, exe_locked=1 WHERE id=?", (rel, game_id))
-        refresh_icon(conn, game_id, folder, rel)
+        refresh_icon(conn, game_id, folder, rel, game.get("engine", ""))
 
 
 def set_meta(game_id, fields):

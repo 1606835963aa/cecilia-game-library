@@ -219,10 +219,15 @@ function compareGames(a, b) {
 }
 
 // ---------------------------------------------------------------- 左侧列表
+const usableIcon = g => (g.icon && !g.icon_default ? g.icon : '');
+
 function thumbHtml(g) {
-  // 有封面优先用封面：很多游戏的 exe 图标是引擎自带的（比如 Godot 的蓝色小机器人）
-  const name = g.cover || g.icon;
-  if (name) return img(g, name, 'thumb');
+  // 优先竖版封面和游戏自带非默认图标；没有时用横幅大图居中裁剪，避免露出引擎默认图标或首字母
+  const icon = usableIcon(g);
+  if (g.cover) return img(g, g.cover, 'thumb');
+  if (icon) return img(g, icon, 'thumb');
+  if (g.hero) return img(g, g.hero, 'thumb hero-thumb');
+  if (g.icon) return img(g, g.icon, 'thumb');
   return `<span class="thumb letter" style="background:${gradient(g)}">${firstLetter(g)}</span>`;
 }
 
@@ -281,14 +286,15 @@ function renderTopbar() {
 // ---------------------------------------------------------------- 主页
 function artHtml(g) {
   let inner;
+  const icon = usableIcon(g);
   if (g.cover) {
     inner = img(g, g.cover, 'full', 'loading="lazy"');
   } else if (g.hero) {
     // 没有竖版封面：横幅大图模糊铺底，原图完整放在中间，下面是 Logo 或名字
     inner = `${blurBg(g, g.hero)}${img(g, g.hero, 'banner', 'loading="lazy"')}
       ${g.logo ? img(g, g.logo, 'logo', 'loading="lazy"') : `<div class="title">${esc(g.name)}</div>`}`;
-  } else if (g.icon) {
-    inner = `${blurBg(g, g.icon)}${img(g, g.icon, 'icon', 'loading="lazy"')}<div class="title">${esc(g.name)}</div>`;
+  } else if (icon) {
+    inner = `${blurBg(g, icon)}${img(g, icon, 'icon', 'loading="lazy"')}<div class="title">${esc(g.name)}</div>`;
   } else {
     inner = `<div class="blur" style="background:${gradient(g)};filter:none"></div><div class="letter">${firstLetter(g)}</div><div class="title">${esc(g.name)}</div>`;
   }
@@ -312,8 +318,9 @@ function tileHtml(g) {
 
 function spotlightHtml(g) {
   let bg;
+  const icon = usableIcon(g);
   if (g.hero) bg = heroArt(g, 'sp-bg');
-  else if (g.cover || g.icon) bg = blurBg(g, g.cover || g.icon, 'sp-bg soft');
+  else if (g.cover || icon) bg = blurBg(g, g.cover || icon, 'sp-bg soft');
   else bg = `<div class="sp-bg" style="background:${gradient(g)}"></div>`;
   const played = !!g.last_played;
   const meta = [
@@ -390,8 +397,9 @@ function renderGroup(id) {
 // ---------------------------------------------------------------- 游戏页面
 function heroHtml(g) {
   let bg;
+  const icon = usableIcon(g);
   if (g.hero) bg = heroArt(g, 'bg');
-  else if (g.cover || g.icon) bg = blurBg(g, g.cover || g.icon, 'bg soft');
+  else if (g.cover || icon) bg = blurBg(g, g.cover || icon, 'bg soft');
   else bg = `<div class="bg" style="background:${gradient(g)}"></div>`;
   const sub = [g.version && `v${g.version}`, g.engine, g.platform].filter(Boolean).map(esc).join('<i class="dot"></i>');
   return `
@@ -616,7 +624,7 @@ function renderGame(id) {
 }
 
 // 资料或图片变了（比如后台刚找到资料）才需要整页重画
-const artKey = g => [g.name, g.cover, g.hero, g.logo, g.description, g.meta_id, g.scraping, g.is_wishlist, g.wish_version, g.latest_version, g.version_status, g.version_checked_at, g.screenshots.length, g.group_id, group(g.group_id)?.name, state.bust[g.id]].join('|');
+const artKey = g => [g.name, g.icon, g.icon_default, g.cover, g.hero, g.logo, g.description, g.meta_id, g.scraping, g.is_wishlist, g.wish_version, g.latest_version, g.version_status, g.version_checked_at, g.screenshots.length, g.group_id, group(g.group_id)?.name, state.bust[g.id]].join('|');
 
 function updateGameLive() {
   const g = game(state.route.id);
