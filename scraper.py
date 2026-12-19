@@ -59,18 +59,18 @@ SKIP_WORDS = re.compile(
 
 
 # ---------------------------------------------------------------- 网络
-def http_get(url, payload=None, headers=None):
+def http_get(url, payload=None, headers=None, timeout=20):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Content-Type": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=20, context=SSL_CTX) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
         body = resp.read(DOWNLOAD_LIMIT + 1)
     if len(body) > DOWNLOAD_LIMIT:
         raise ValueError("文件太大")
     return body
 
 
-def get_json(url, payload=None, headers=None):
-    return json.loads(http_get(url, payload, headers))
+def get_json(url, payload=None, headers=None, timeout=20):
+    return json.loads(http_get(url, payload, headers, timeout=timeout))
 
 
 def get_text(url, headers=None):
@@ -246,33 +246,67 @@ def search_candidates(game, local, twin=None):
     return ordered[:4]
 
 
-def version_fields(title="", description="", page=""):
-    """只认明确标注的版本和当前下载文件名，更新日期、历史版本列表不能当当前版本。"""
-    def unique(values):
-        values = list(dict.fromkeys(v.strip() for v in values))
-        return values[0] if len(values) == 1 else ""
+NON_GAME_VERSION_PREFIX = re.compile(
+    r"(?:windows|win|android|ios|macos|mac\s*os|linux|directx|dx|opengl|vulkan|shader|unity|unreal|godot|ren'?py|rpg\s*maker|python|nw\.?js)\s*$",
+    re.I,
+)
+UPLOAD_SECONDARY_WORDS = re.compile(r"\b(?:demo|trial|prologue|teaser|patch|dlc|ost|soundtrack|artbook|guide|walkthrough)\b", re.I)
 
+
+def _pick_version(values, prefer_max=True):
+    cleaned = list(dict.fromkeys(v for v in (library.clean_version(raw) for raw in values) if v))
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1 or not prefer_max:
+        return cleaned[0]
+    best = cleaned[0]
+    for cand in cleaned[1:]:
+        if wishlist.comparison(best, cand) == "newer":
+            best = cand
+    return best
+
+
+def _find_clean_versions(pattern, text, flags=re.I):
+    found = []
+    for m in re.finditer(pattern, text or "", flags):
+        before = (text or "")[max(0, m.start() - 24):m.start()]
+        if NON_GAME_VERSION_PREFIX.search(before):
+            continue
+        ver = library.clean_version(m.group(1))
+        if ver:
+            found.append(ver)
+    return found
+
+
+def version_fields(title="", description="", page="", extra_candidates=()):
+    """从官网标题、说明、版本字段、更新日志和下载文件名中提取当前版本。"""
     candidates = (
-        (re.findall(r"(?:latest|current|最新|当前)\s*(?:version|版本|バージョン)?\s*[:：=]?\s*v?" + VERSION_NUMBER, description, re.I), "官网说明"),
-        (re.findall(r"(?:\bv(?:er(?:sion)?\.?)?|版本|バージョン)\s*[:：=]?\s*" + VERSION_NUMBER, title, re.I), "作品标题"),
-        (re.findall(r"[\[【(（]\s*v?" + VERSION_NUMBER + r"\s*[\]】)）]", title, re.I), "作品标题"),
-        (re.findall(r'["\']softwareVersion["\']\s*:\s*["\']v?' + VERSION_NUMBER, page, re.I), "官网版本字段"),
-        (re.findall(r"^\s*(?:version|版本|バージョン)\s*[:：=]?\s*v?" + VERSION_NUMBER, description, re.I | re.M), "官网说明"),
+        (_find_clean_versions(r"(?:latest|current|最新|当前)\s*(?:version|ver\.?|版本|バージョン)?\s*[:：=]?\s*v?" + VERSION_NUMBER, description), "官网说明", False),
+        (_find_clean_versions(r"(?:\bv(?:er(?:sion)?\.?)?|版本|バージョン)\s*[:：=]?\s*" + VERSION_NUMBER, title), "作品标题", True),
+        (_find_clean_versions(r"[\[【(（]\s*v?" + VERSION_NUMBER + r"\s*[\]】)）]", title), "作品标题", True),
+        (_find_clean_versions(r'["\']softwareVersion["\']\s*:\s*["\']v?' + VERSION_NUMBER, page), "官网版本字段", True),
+        (_find_clean_versions(r"^\s*(?:version|ver\.?|版本|バージョン)\s*[:：=]?\s*v?" + VERSION_NUMBER, description, re.I | re.M), "官网说明", False),
+        *extra_candidates,
     )
-    for values, evidence in candidates:
-        value = unique(values)
+    for values, evidence, prefer_max in candidates:
+        value = _pick_version(values, prefer_max=prefer_max)
         if value:
             return {"online_version": value, "version_evidence": evidence}
     names = re.findall(r'<[^>]+class=["\'][^"\']*\bupload_name\b[^"\']*["\'][^>]*>(.*?)</(?:div|span)>', page, re.S | re.I)
-    versions = []
+    primary, fallback = [], []
     for name in names:
-        filename = re.match(r"(.+?\.(?:zip|7z|rar|exe|apk|tar(?:\.gz|\.bz2)?))(?=\s|$)", html_text(name), re.I)
-        if not filename:
+        text = html_text(name)
+        if not text:
             continue
-        for value in re.findall(r"(?:^|[\s_\-])v?" + VERSION_NUMBER + r"(?=[\s_.\-]|$)", filename.group(1), re.I):
-            if not re.fullmatch(r"20\d{2}\.\d{1,2}\.\d{1,2}", value):
-                versions.append(value)
-    value = unique(versions)
+        filename = re.match(r"(.+?\.(?:zip|7z|rar|exe|apk|tar(?:\.gz|\.bz2)?))(?=\s|$)", text, re.I)
+        label = filename.group(1) if filename else re.sub(r"\s+\d+(?:\.\d+)?\s*(?:KB|MB|GB|B)\b.*$", "", text, flags=re.I)
+        target = fallback if UPLOAD_SECONDARY_WORDS.search(label) else primary
+        pattern = (r"(?:^|[\s_\-\[(【（])(?:v(?:er(?:sion)?)?\.?\s*)?" if filename else r"(?:^|[\s_\-\[(【（])v(?:er(?:sion)?)?\.?\s*") + VERSION_NUMBER + r"(?=[\s_.\-\])】）]|$)"
+        for value in re.findall(pattern, label, re.I):
+            cleaned = library.clean_version(value)
+            if cleaned:
+                target.append(cleaned)
+    value = _pick_version(primary) or _pick_version(fallback)
     return {"online_version": value, "version_evidence": "官网下载文件名" if value else ""}
 
 
@@ -781,6 +815,35 @@ def steam_assets(appid):
     return url_of
 
 
+STEAM_NEWS_VERSION = re.compile(
+    r"(?:\b(?:v(?:er(?:sion)?)?\.?|patch|update|hotfix|build)\s*[:：#_-]?\s*v?" + VERSION_NUMBER + r"|(?:版本|更新)\s*[:：]?\s*v?" + VERSION_NUMBER + r")",
+    re.I,
+)
+
+
+def steam_news_versions(appid):
+    """Steam 商店页不提供版本号字段，从官方社区更新公告标题提取最新版本。"""
+    url = (
+        "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?"
+        + urllib.parse.urlencode({"appid": str(appid), "count": 8, "maxlength": 1, "feeds": "steam_community_announcements"})
+    )
+    try:
+        items = get_json(url, timeout=8).get("appnews", {}).get("newsitems") or []
+    except Exception:
+        return []
+    found = []
+    for item in items:
+        title = str(item.get("title") or "")
+        for m in STEAM_NEWS_VERSION.finditer(title):
+            ver = library.clean_version(m.group(1) or m.group(2))
+            if ver:
+                found.append(ver)
+                break
+        if found:
+            break
+    return found
+
+
 def steam_details(appid):
     data = get_json(f"https://store.steampowered.com/api/appdetails?appids={appid}&l=schinese&cc=US")[appid]
     if not data.get("success"):
@@ -788,9 +851,14 @@ def steam_details(appid):
     d = data["data"]
     asset = steam_assets(appid)
     release = d.get("release_date") or {}
+    ver_info = version_fields(d.get("name", ""), html_text(d.get("detailed_description") or ""))
+    if not ver_info["online_version"]:
+        news_vers = steam_news_versions(appid)
+        if news_vers:
+            ver_info = {"online_version": news_vers[0], "version_evidence": "Steam 更新公告"}
     return {
         "source": "steam", "id": appid, "title": d.get("name", ""),
-        **version_fields(d.get("name", ""), html_text(d.get("detailed_description") or "")),
+        **ver_info,
         "description": html.unescape(re.sub(r"<[^>]+>", "", d.get("short_description") or "")).strip(),
         "developer": "、".join(d.get("developers") or []),
         "released": release.get("date", ""),
@@ -881,6 +949,21 @@ def dlsite_search(term):
     return results
 
 
+def dlsite_page_versions(page):
+    """提取 DLsite 作品页更新履历或正文中的 Ver.x.xx 标注。"""
+    blocks = []
+    for marker in ('class="version_up', 'class="work_update', 'class="update_info', 'id="work_outline'):
+        if marker in page:
+            blocks.append(html_text(inner_div(page, marker)))
+    blocks.append(html_text(inner_div(page, 'itemprop="description"')))
+    found = []
+    for text in blocks:
+        if not text:
+            continue
+        found.extend(_find_clean_versions(r"(?:ver(?:sion)?\.?|v|版本|バージョン)\s*[:：=]?\s*" + VERSION_NUMBER, text))
+    return found
+
+
 def dlsite_details(code):
     code = code.upper()
     info = dlsite_info([code]).get(code)
@@ -891,10 +974,12 @@ def dlsite_details(code):
     maker = re.search(r"\[([^\]]+)\] \| DLsite", html.unescape(og_title.group(1))) if og_title else None
     genre_block = re.search(r'<div class="main_genre">(.*?)</div>', page, re.S)
     shots = re.findall(r'(//img\.dlsite\.jp/modpub/images2/work/[^"\'\s]+?_img_smp\d+\.(?:jpg|png|webp))', page)
+    desc = html_text(inner_div(page, 'itemprop="description"'))
+    extra = ((dlsite_page_versions(page), "DLsite 更新记录", True),)
     return {
         "source": "dlsite", "id": code, "title": dlsite_title(info.get("work_name")),
-        **version_fields(dlsite_title(info.get("work_name")), html_text(inner_div(page, 'itemprop="description"')), page),
-        "description": html_text(inner_div(page, 'itemprop="description"')),
+        **version_fields(dlsite_title(info.get("work_name")), desc, page, extra_candidates=extra),
+        "description": desc,
         "developer": maker.group(1) if maker else "",
         "released": (info.get("regist_date") or "")[:10],
         "genres": [html.unescape(g) for g in re.findall(r">([^<>]+)</a>", genre_block.group(1))][:8] if genre_block else [],
@@ -970,6 +1055,24 @@ def itch_icon(page, url):
     return urllib.parse.urljoin(url, html.unescape(href.group(1))) if href else ""
 
 
+def itch_devlog_versions(page):
+    """从 itch.io 作品页的 Devlogs（开发日志）标题提取最新版本号。"""
+    links = re.findall(r'<a\b[^>]*href=["\'][^"\']*/devlog/\d+/[^"\']*["\'][^>]*>(.*?)</a>', page, re.S | re.I)
+    found = []
+    for raw in links[:10]:
+        text = html_text(raw)
+        if not text:
+            continue
+        vers = _find_clean_versions(
+            r"(?:\bv(?:er(?:sion)?\.?)?|update|patch|release|build|版本)\s*[:：#_-]?\s*v?" + VERSION_NUMBER,
+            text,
+        )
+        if vers:
+            found.append(vers[0])
+            break
+    return found
+
+
 def itch_details(url):
     url = itch_url(url)
     if not url:
@@ -983,10 +1086,16 @@ def itch_details(url):
     rows = {k.strip(): v for k, v in re.findall(r"<tr><td>([^<]+)</td><td>(.*?)</td></tr>", page)}
     published = re.search(r'title="([^"@]+)', rows.get("Published") or rows.get("Release date") or "")
     genres = [g.strip() for k in ("Genre", "Tags") for g in html_text(rows.get(k, "")).split(",") if g.strip()]
+    desc = html_text(inner_div(page, 'class="formatted_description'))
+    ver_info = version_fields(data.get("title", ""), desc, page)
+    if not ver_info["online_version"]:
+        devlog_vers = itch_devlog_versions(page)
+        if devlog_vers:
+            ver_info = {"online_version": devlog_vers[0], "version_evidence": "itch.io 更新日志"}
     return {
         "source": "itch", "id": url, "title": data.get("title", ""),
-        **version_fields(data.get("title", ""), html_text(inner_div(page, 'class="formatted_description')), page),
-        "description": html_text(inner_div(page, 'class="formatted_description')),
+        **ver_info,
+        "description": desc,
         "developer": "、".join(a["name"] for a in data.get("authors") or []),
         "released": itch_date(published.group(1)) if published else "",
         "genres": list(dict.fromkeys(genres))[:8],
@@ -1319,6 +1428,11 @@ def apply(game_id, meta, local):
     if new_name and not game["name_locked"]:
         fields["name"] = new_name
     library.set_meta(game_id, fields)
+    if not game["is_wishlist"] and not game["version"] and not game.get("version_locked"):
+        detected = library.resolve_local_version(library.to_abs(game["path"]), "", game.get("engine", ""), game.get("exe", ""))
+        if detected:
+            with library._db_lock, library.connect() as conn:
+                conn.execute("UPDATE games SET version=? WHERE id=? AND version='' AND version_locked=0", (detected, game_id))
     if meta.get("source"):
         wishlist.record_version(game_id, meta.get("online_version"), meta.get("version_evidence", ""))
     fields["game_id"] = game_id
@@ -1431,7 +1545,7 @@ def add_wishlist(source, item_id, baseline=""):
 
 def check_wishlist_version(game_id):
     game = library.get_game(game_id)
-    if not game or not game["wishlisted_at"] or game["meta_source"] not in DETAILS:
+    if not game or game["meta_source"] not in DETAILS or not game["meta_id"]:
         raise ValueError("这条记录没有可检查的官网来源")
     try:
         meta = DETAILS[game["meta_source"]](game["meta_id"])

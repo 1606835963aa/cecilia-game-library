@@ -133,7 +133,7 @@ class PlayTracker:
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
                 close_fds=True,
             )
-            session = library.start_session(gid)
+            session = library.start_session(gid, game.get("version") or "")
             now = time.time()
             with self.lock:
                 self.running[gid] = {
@@ -622,8 +622,8 @@ async def api_attach_wishlist(game_id: int, request: Request):
 async def api_record_wishlist_version(game_id: int, request: Request):
     version = str((await request.json()).get("version") or "").strip()
     game = require_game(game_id, request)
-    if not game["wishlisted_at"]:
-        raise HTTPException(400, "这款游戏没有愿望单版本记录")
+    if not game["wishlisted_at"] and not game["meta_source"]:
+        raise HTTPException(400, "这款游戏没有可对比的官网版本记录")
     if not version or len(version) > 80:
         raise HTTPException(400, "请填写 80 个字以内的版本号")
     await run_blocking(wishlist.record_version, game_id, version, "手动填写", "manual")
@@ -694,10 +694,90 @@ def api_exes(game_id: int, request: Request):
     return {"exes": library.list_exes(folder) if folder.is_dir() else [], "current": game["exe"]}
 
 
+@app.get("/api/stats")
+def api_stats(request: Request):
+    return library.playtime_stats(tracker.seconds(), unlocked_groups=unlocked_groups(request))
+
+
 @app.get("/api/games/{game_id}/sessions")
-def api_sessions(game_id: int, request: Request):
+def api_sessions(game_id: int, request: Request, limit: int = 30, offset: int = 0):
     require_game(game_id, request)
-    return {"sessions": library.recent_sessions(game_id)}
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    rows = library.recent_sessions(game_id, limit=limit + 1, offset=offset)
+    has_more = len(rows) > limit
+    return {
+        "sessions": rows[:limit],
+        "has_more": has_more,
+        "summary": library.game_session_summary(game_id),
+    }
+
+
+@app.post("/api/games/{game_id}/sessions")
+async def api_add_session(game_id: int, request: Request):
+    require_game(game_id, request, local=True)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "提交的数据格式不对")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "提交的数据格式不对")
+    try:
+        record = await run_blocking(
+            library.add_manual_session,
+            game_id,
+            body.get("started_at"),
+            body.get("seconds"),
+            body.get("note", ""),
+            body.get("version"),
+        )
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"session": record, "summary": library.game_session_summary(game_id)}
+
+
+@app.patch("/api/games/{game_id}/sessions/{session_id}")
+async def api_update_session(game_id: int, session_id: int, request: Request):
+    require_game(game_id, request)
+    if not 0 < session_id < 2**63:
+        raise HTTPException(404, "找不到这条游玩记录")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "提交的数据格式不对")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "提交的数据格式不对")
+    try:
+        record = await run_blocking(
+            lambda: library.update_session_record(
+                game_id,
+                session_id,
+                seconds=body["seconds"] if "seconds" in body else None,
+                started_at=body["started_at"] if "started_at" in body else None,
+                note=body["note"] if "note" in body else None,
+            )
+        )
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"session": record, "summary": library.game_session_summary(game_id)}
+
+
+@app.delete("/api/games/{game_id}/sessions/{session_id}")
+async def api_delete_session(game_id: int, session_id: int, request: Request):
+    require_game(game_id, request)
+    if not 0 < session_id < 2**63:
+        raise HTTPException(404, "找不到这条游玩记录")
+    try:
+        await run_blocking(library.delete_session_record, game_id, session_id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "summary": library.game_session_summary(game_id)}
 
 
 @app.post("/api/games/{game_id}/exe")

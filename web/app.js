@@ -30,6 +30,8 @@ const ICONS = {
   clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  chart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>',
 };
 
 const ANDROID_HELP = {
@@ -60,6 +62,9 @@ const state = {
   viewer: 0,
   ctx: null,       // 右键菜单：{ id, items }
   focusName: false,
+  sessions: { gameId: null, items: [], hasMore: false, summary: null },
+  sessionEdit: null, // 正在补录或修改的游玩记录：{ gameId, id }
+  stats: { data: null, trendDays: 14, rankRange: 'all' },
 };
 const loadedImages = new Set();
 const SMALL_ART_WIDTH = 1100;
@@ -113,14 +118,31 @@ function toast(msg, isError = false) {
 // ---------------------------------------------------------------- 格式化
 function fmtDuration(sec) {
   if (!sec) return '没玩过';
-  if (sec < 60) return '不到 1 分钟';
+  if (sec < 60) return `${sec} 秒`;
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   if (!h) return `${m} 分钟`;
   return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
 }
 
-const fmtRunning = sec => (sec < 60 ? '刚开始' : fmtDuration(sec));
+function fmtDurationShort(sec) {
+  if (!sec) return '0 分钟';
+  if (sec < 60) return `${sec} 秒`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (!h) return `${m} 分`;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+function fmtRunning(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  if (sec < 60) return `${sec} 秒`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (!h) return `${m} 分 ${String(s).padStart(2, '0')} 秒`;
+  return `${h} 小时 ${String(m).padStart(2, '0')} 分`;
+}
 const parseTime = str => new Date(str.replace(' ', 'T'));
 
 function fmtAgo(str) {
@@ -308,7 +330,7 @@ function artHtml(g) {
 
 function tileHtml(g) {
   const meta = g.is_wishlist ? `愿望单${g.latest_version ? ' · v' + esc(g.latest_version) : ''}${g.version_comparison === 'newer' ? ' · 有新版' : ''}` : isRunning(g) ? `运行中 · ${fmtRunning(g.running_seconds)}`
-    : g.play_seconds ? fmtDuration(g.play_seconds) : g.version ? `v${esc(g.version)}` : fmtSize(g.size_bytes);
+    : `${g.play_seconds ? fmtDuration(g.play_seconds) : g.version ? `v${esc(g.version)}` : fmtSize(g.size_bytes)}${g.version_comparison === 'newer' ? ' · 有新版' : ''}`;
   return `
     <a data-gid="${g.id}" class="tile ${g.missing ? 'missing' : ''} ${isRunning(g) ? 'running' : ''}" href="#/game/${g.id}" title="${esc(g.name)}">
       ${artHtml(g)}
@@ -500,19 +522,32 @@ function pictureHtml(g, kind, label) {
 
 // 两个版本并排优先，检查为主要操作，历史为次要；沿用文字色和 12、24px 间距。
 function versionCard(g) {
-  if (!g.wishlisted_at) return '';
-  const labels = {newer: '发现新版', same: '与加入时相同', older: '官网版本号较小', changed: '版本有变化', unknown: '待确认版本'};
+  if (!g.wishlisted_at && !g.meta_source) return '';
+  const labels = {
+    newer: '发现新版',
+    same: g.is_wishlist ? '与加入时相同' : '已是最新版',
+    older: '官网版本号较小',
+    changed: '版本有变化',
+    unknown: '待确认版本',
+  };
   const note = g.version_status === 'unknown' ? '这次官网没有明确标注版本，保留上次记录。' : g.version_status === 'error' ? '这次没有检查成功，保留上次记录。' : g.version_status === 'manual' ? '最近版本由你手动填写。' : g.version_evidence;
+  const leftField = g.is_wishlist
+    ? `<div class="field"><label for="wish-start">加入时版本</label><input id="wish-start" type="text" data-field="wish_version" value="${esc(g.wish_version)}" maxlength="80" placeholder="未提供，可手动补填"></div>`
+    : `<div class="field"><label for="local-ver-compare">本地版本</label><input id="local-ver-compare" type="text" data-field="version" value="${esc(g.version)}" maxlength="80" placeholder="未识别，可手动补填"></div>`;
+  const subInfo = [
+    g.wishlisted_at ? `${g.wishlisted_at.slice(0, 10)} 加入愿望单` : '',
+    g.version_checked_at ? `最近检查 ${esc(g.version_checked_at)}` : '',
+  ].filter(Boolean).join(' · ');
   return `<section class="card version-card">
-    <h3>版本对比 <span class="version-result">${labels[g.version_comparison]}</span></h3>
+    <h3>版本对比 <span class="version-result ${g.version_comparison === 'newer' ? 'is-newer' : ''}">${labels[g.version_comparison] || '待确认版本'}</span></h3>
     <div class="inner">
       <div class="version-pair">
-        <div class="field"><label for="wish-start">加入时版本</label><input id="wish-start" type="text" data-field="wish_version" value="${esc(g.wish_version)}" maxlength="80" placeholder="未提供，可手动补填"></div>
-        <div class="field"><label for="wish-current">最近记录版本</label><input id="wish-current" type="text" data-wish-version value="${esc(g.latest_version)}" maxlength="80" placeholder="未提供，可手动补填"></div>
+        ${leftField}
+        <div class="field"><label for="wish-current">官网最新版本</label><input id="wish-current" type="text" data-wish-version value="${esc(g.latest_version)}" maxlength="80" placeholder="未提供，可手动补填"></div>
       </div>
-      <p class="wish-help">${esc(note || '官网未提供版本号。')}</p>
-      <p class="wish-help">${g.wishlisted_at.slice(0,10)} 加入${g.version_checked_at ? ' · 最近检查 ' + esc(g.version_checked_at) : ''}</p>
-      ${!g.is_wishlist ? `<button class="btn" data-wish-check ${g.scraping ? 'disabled' : ''}>${ICONS.refresh}检查版本</button>` : ''}
+      <p class="wish-help">${esc(note || '点下方按钮可从官网检查最新版本。')}</p>
+      ${subInfo ? `<p class="wish-help">${subInfo}</p>` : ''}
+      ${!g.is_wishlist && g.meta_source ? `<button class="btn" data-wish-check ${g.scraping ? 'disabled' : ''}>${ICONS.refresh}检查官网版本</button>` : ''}
       ${g.version_history.length ? `<details class="version-history"><summary>版本记录（${g.version_history.length}）</summary><ul>${[...g.version_history].reverse().map(item => `<li><b>${esc(item.version)}</b><span>${esc(item.checked_at)} · ${esc(item.evidence || '官网')}</span></li>`).join('')}</ul></details>` : ''}
     </div>
   </section>`;
@@ -544,9 +579,14 @@ function renderGame(id) {
         </section>` : ''}
         ${aboutHtml(g)}
         ${shotsHtml(g)}
-        <section class="card">
-          <h3>游玩记录</h3>
+        <section class="card sessions-card">
+          <div class="card-head-row">
+            <h3>游玩记录</h3>
+            ${!g.is_wishlist ? `<button type="button" class="link session-add-btn" data-session-add>${ICONS.plus}手动补录</button>` : ''}
+          </div>
+          <div id="sessions-summary" class="sessions-summary" hidden></div>
           <ul class="sessions" id="sessions"><li class="muted">加载中……</li></ul>
+          <div id="sessions-more" class="sessions-more" hidden><button type="button" class="link" data-sessions-more>加载更多记录</button></div>
         </section>
         <section class="card notes">
           <h3>备注</h3>
@@ -624,7 +664,7 @@ function renderGame(id) {
 }
 
 // 资料或图片变了（比如后台刚找到资料）才需要整页重画
-const artKey = g => [g.name, g.icon, g.icon_default, g.cover, g.hero, g.logo, g.description, g.meta_id, g.scraping, g.is_wishlist, g.wish_version, g.latest_version, g.version_status, g.version_checked_at, g.screenshots.length, g.group_id, group(g.group_id)?.name, state.bust[g.id]].join('|');
+const artKey = g => [g.name, g.version, g.icon, g.icon_default, g.cover, g.hero, g.logo, g.description, g.meta_id, g.scraping, g.is_wishlist, g.wish_version, g.latest_version, g.version_status, g.version_checked_at, g.screenshots.length, g.group_id, group(g.group_id)?.name, state.bust[g.id]].join('|');
 
 function updateGameLive() {
   const g = game(state.route.id);
@@ -643,24 +683,158 @@ function updateGameLive() {
   if ($('#sessions').dataset.key !== sessionsKey(g)) loadSessions(g);
 }
 
-// 启动次数或运行状态变了，游玩记录才需要重新加载
-const sessionsKey = g => `${g.play_count}-${isRunning(g)}`;
+// 启动次数、总时长或运行状态变了，游玩记录才需要重新加载
+const sessionsKey = g => `${g.play_count}-${g.play_seconds}-${isRunning(g)}`;
 
-async function loadSessions(g) {
+function renderSessionItem(s) {
+  const startClock = (s.started_at || '').slice(11, 16);
+  const endClock = s.ended_at ? s.ended_at.slice(11, 16) : '';
+  const sameDay = s.ended_at && s.started_at.slice(0, 10) === s.ended_at.slice(0, 10);
+  const rangeText = !s.ended_at
+    ? `${s.started_at.slice(0, 16)} 起`
+    : sameDay
+      ? `${s.started_at.slice(0, 10)} ${startClock} - ${endClock}`
+      : `${s.started_at.slice(0, 16)} - ${s.ended_at.slice(5, 16)}`;
+  const badges = [
+    s.version ? `<span class="s-badge">v${esc(s.version)}</span>` : '',
+    s.source === 'manual' ? '<span class="s-badge manual">手动</span>' : '',
+  ].filter(Boolean).join('');
+  const actions = s.ended_at
+    ? `<span class="s-actions">
+        <button type="button" class="s-act" data-session-edit="${s.id}" title="修改时长或备注" aria-label="修改">${ICONS.edit}</button>
+        <button type="button" class="s-act danger" data-session-del="${s.id}" title="删除这条记录" aria-label="删除">${ICONS.trash}</button>
+      </span>`
+    : '';
+  return `<li data-sid="${s.id}">
+    <div class="s-main">
+      <div class="s-row">
+        <span class="day">${fmtAgo(s.started_at)}</span>
+        <span class="time">${esc(rangeText)}</span>
+        ${badges}
+        <span class="len">${s.ended_at ? fmtDuration(s.seconds) : '进行中'}</span>
+        ${actions}
+      </div>
+      ${s.note ? `<div class="s-note">${esc(s.note)}</div>` : ''}
+    </div>
+  </li>`;
+}
+
+function renderSessionsList(g) {
   const el = $('#sessions');
+  const sumEl = $('#sessions-summary');
+  const moreEl = $('#sessions-more');
+  if (!el) return;
+  const { items, hasMore, summary } = state.sessions;
+  if (sumEl && summary && summary.play_count > 0) {
+    sumEl.hidden = false;
+    sumEl.innerHTML = `
+      <div class="s-metric"><span>近 7 天</span><b>${fmtDuration(summary.recent_7d_seconds)}</b></div>
+      <div class="s-metric"><span>平均每次</span><b>${fmtDuration(summary.avg_seconds)}</b></div>
+      <div class="s-metric"><span>最长单次</span><b>${fmtDuration(summary.longest_seconds)}</b></div>
+      <div class="s-metric"><span>首次游玩</span><b>${esc(summary.first_played.slice(0, 10))}</b></div>`;
+  } else if (sumEl) {
+    sumEl.hidden = true;
+    sumEl.replaceChildren();
+  }
+  el.innerHTML = items.length
+    ? items.map(renderSessionItem).join('')
+    : `<li class="muted">${g.is_wishlist ? '下载关联后再记录游玩时长。' : g.platform === 'PC' ? '还没从游戏库启动过。点「开始游戏」会自动计时，也可以点右上角手动补录。' : '安卓游戏不会自动计时，可以点右上角「手动补录」记录游玩时长。'}</li>`;
+  if (moreEl) moreEl.hidden = !hasMore;
+}
+
+async function loadSessions(g, append = false) {
+  const el = $('#sessions');
+  if (!el) return;
   el.dataset.key = sessionsKey(g);
+  const offset = append && state.sessions.gameId === g.id ? state.sessions.items.length : 0;
   try {
-    const { sessions } = await api('GET', `/api/games/${g.id}/sessions`);
-    if (state.route.id !== g.id) return;
-    el.innerHTML = sessions.length
-      ? sessions.map(s => {
-        const d = parseTime(s.started_at);
-        return `<li><span class="day">${fmtAgo(s.started_at)}</span><span class="time">${fmtDate(d)} ${s.started_at.slice(11, 16)}</span>
-          <span class="len">${s.ended_at ? fmtDuration(s.seconds) : '进行中'}</span></li>`;
-      }).join('')
-      : `<li class="muted">${g.platform === 'PC' ? '还没从游戏库启动过。点「开始游戏」启动，会自动记录时长。' : '安卓游戏不在电脑上运行，没有游玩记录。'}</li>`;
+    const data = await api('GET', `/api/games/${g.id}/sessions?limit=30&offset=${offset}`);
+    if (state.route.page !== 'game' || state.route.id !== g.id) return;
+    state.sessions = {
+      gameId: g.id,
+      items: append ? [...state.sessions.items, ...data.sessions] : data.sessions,
+      hasMore: !!data.has_more,
+      summary: data.summary || null,
+    };
+    renderSessionsList(g);
   } catch (e) {
     el.innerHTML = `<li class="muted">${esc(e.message)}</li>`;
+  }
+}
+
+function toDatetimeLocal(str) {
+  if (str) return str.replace(' ', 'T').slice(0, 16);
+  const d = new Date(Date.now() - 3600 * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function openSessionDialog(gameId, session = null) {
+  state.sessionEdit = { gameId, id: session ? session.id : null };
+  $('#session-dialog-title').textContent = session ? '修改游玩记录' : '手动补录游玩时长';
+  $('#session-start').value = toDatetimeLocal(session?.started_at);
+  const totalMins = session ? Math.max(1, Math.round((session.seconds || 0) / 60)) : 60;
+  $('#session-hours').value = Math.floor(totalMins / 60);
+  $('#session-mins').value = totalMins % 60;
+  $('#session-note').value = session?.note || '';
+  $('#session-error').hidden = true;
+  $('#session-error').textContent = '';
+  $('#session-dialog').showModal();
+  $('#session-hours').focus();
+}
+
+async function saveSessionDialog(e) {
+  e.preventDefault();
+  if (!state.sessionEdit) return;
+  const errEl = $('#session-error');
+  const startRaw = $('#session-start').value.trim();
+  const hours = parseInt($('#session-hours').value || '0', 10);
+  const mins = parseInt($('#session-mins').value || '0', 10);
+  const note = $('#session-note').value.trim();
+  const seconds = (Number.isFinite(hours) ? hours : 0) * 3600 + (Number.isFinite(mins) ? mins : 0) * 60;
+  if (!startRaw) {
+    errEl.textContent = '请选择开始时间';
+    errEl.hidden = false;
+    return;
+  }
+  if (seconds <= 0) {
+    errEl.textContent = '时长至少要填 1 分钟';
+    errEl.hidden = false;
+    return;
+  }
+  const started_at = startRaw.replace('T', ' ') + (startRaw.length === 16 ? ':00' : '');
+  const { gameId, id } = state.sessionEdit;
+  try {
+    if (id) {
+      await api('PATCH', `/api/games/${gameId}/sessions/${id}`, { started_at, seconds, note });
+      toast('游玩记录已修改');
+    } else {
+      await api('POST', `/api/games/${gameId}/sessions`, { started_at, seconds, note });
+      toast('已补录游玩时长');
+    }
+    $('#session-dialog').close();
+    state.stats.data = null;
+    await load(true);
+    const g = game(gameId);
+    if (g && state.route.page === 'game' && state.route.id === gameId) await loadSessions(g);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.hidden = false;
+  }
+}
+
+async function deleteSessionItem(gameId, sessionId) {
+  const ok = await ask('删除这条游玩记录？', '删除后会从总游玩时长和统计里减去这次时长，不能恢复。', '删除');
+  if (!ok) return;
+  try {
+    await api('DELETE', `/api/games/${gameId}/sessions/${sessionId}`);
+    toast('已删除游玩记录');
+    state.stats.data = null;
+    await load(true);
+    const g = game(gameId);
+    if (g && state.route.page === 'game' && state.route.id === gameId) await loadSessions(g);
+  } catch (err) {
+    toast(err.message, true);
   }
 }
 
@@ -673,6 +847,250 @@ async function loadExes(g) {
       || '<option>（文件夹里没有 exe）</option>';
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+// ---------------------------------------------------------------- 游玩统计
+function heatLevel(sec) {
+  if (!sec) return 0;
+  if (sec < 1800) return 1;
+  if (sec < 5400) return 2;
+  if (sec < 10800) return 3;
+  return 4;
+}
+
+function statsThumbHtml(item) {
+  const icon = item.icon && !item.icon_default ? item.icon : '';
+  const g = { id: item.id ?? item.game_id, name: item.name ?? item.game_name };
+  if (item.cover) return img(g, item.cover, 'thumb');
+  if (icon) return img(g, icon, 'thumb');
+  if (item.hero) return img(g, item.hero, 'thumb hero-thumb');
+  if (item.icon) return img(g, item.icon, 'thumb');
+  return `<span class="thumb letter" style="background:${gradient(g)}">${firstLetter(g)}</span>`;
+}
+
+function renderStatsTrend(data) {
+  const days = state.stats.trendDays === 30 ? data.days_30 : data.days_14;
+  const maxSec = Math.max(...days.map(d => d.seconds), 1);
+  const dense = days.length > 14;
+  const step = dense ? 4 : 1;
+  const bars = days.map((d, idx) => {
+    const pct = d.seconds ? Math.max(6, Math.round((d.seconds / maxSec) * 100)) : 0;
+    const tip = d.seconds
+      ? `${d.date}：${fmtDuration(d.seconds)}（${d.count} 次${d.top_game ? '，主要玩 ' + d.top_game : ''}）`
+      : `${d.date}：未游玩`;
+    const showLabel = !dense || idx === 0 || idx === days.length - 1 || idx % step === 0;
+    const valLabel = !dense && d.seconds ? fmtDurationShort(d.seconds) : '';
+    return `<div class="trend-col ${d.seconds ? 'has-val' : ''}" title="${esc(tip)}">
+      <div class="trend-val">${esc(valLabel)}</div>
+      <div class="trend-bar-wrap"><div class="trend-bar" style="height:${pct}%"></div></div>
+      <div class="trend-lbl">${showLabel ? esc(d.label) : ''}</div>
+    </div>`;
+  }).join('');
+  return `<section class="card stats-card">
+    <div class="card-head-row">
+      <h3>每日游玩趋势</h3>
+      <div class="stats-tabs" role="tablist">
+        <button type="button" class="stats-tab ${state.stats.trendDays === 14 ? 'active' : ''}" data-stats-days="14">近 14 天</button>
+        <button type="button" class="stats-tab ${state.stats.trendDays === 30 ? 'active' : ''}" data-stats-days="30">近 30 天</button>
+      </div>
+    </div>
+    <div class="inner">
+      <div class="trend-chart ${dense ? 'dense' : ''}">${bars}</div>
+    </div>
+  </section>`;
+}
+
+function renderStatsHeatmap(data) {
+  const cells = data.heatmap || [];
+  const weeks = [];
+  for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7));
+  let lastMonth = '';
+  const monthLabels = weeks.map(week => {
+    const first = week[0];
+    if (!first) return '<span></span>';
+    const m = first.date.slice(5, 7);
+    if (m !== lastMonth) {
+      lastMonth = m;
+      return `<span>${parseInt(m, 10)}月</span>`;
+    }
+    return '<span></span>';
+  }).join('');
+  const colsHtml = weeks.map(week => {
+    const colCells = [];
+    for (let r = 0; r < 7; r++) {
+      const c = week[r];
+      if (!c) {
+        colCells.push('<span class="hm-cell empty"></span>');
+        continue;
+      }
+      const lvl = heatLevel(c.seconds);
+      const gamesText = c.games.length ? ' · ' + c.games.map(g => `${g.name}(${fmtDurationShort(g.seconds)})`).join('、') : '';
+      const tip = c.seconds ? `${c.date}：${fmtDuration(c.seconds)}（${c.count} 次）${gamesText}` : `${c.date}：未游玩`;
+      colCells.push(`<span class="hm-cell l${lvl}" title="${esc(tip)}"></span>`);
+    }
+    return `<div class="hm-col">${colCells.join('')}</div>`;
+  }).join('');
+  return `<section class="card stats-card">
+    <div class="card-head-row">
+      <h3>游玩打卡日历</h3>
+      <span class="stats-sub">近 16 周 · 活跃 ${data.summary.active_days_30} 天（近 30 天）</span>
+    </div>
+    <div class="inner">
+      <div class="hm-wrap">
+        <div class="hm-weekdays"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span></div>
+        <div class="hm-main">
+          <div class="hm-months">${monthLabels}</div>
+          <div class="hm-grid">${colsHtml}</div>
+        </div>
+      </div>
+      <div class="hm-legend">
+        <span>少</span>
+        <i class="hm-cell l0"></i><i class="hm-cell l1"></i><i class="hm-cell l2"></i><i class="hm-cell l3"></i><i class="hm-cell l4"></i>
+        <span>多</span>
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderStatsRanking(data) {
+  const range = state.stats.rankRange;
+  const list = (data.rankings && data.rankings[range]) || [];
+  const maxSec = list.length ? Math.max(list[0].seconds, 1) : 1;
+  const rows = list.length
+    ? list.map((item, idx) => {
+      const pct = Math.max(4, Math.round((item.seconds / maxSec) * 100));
+      const sharePct = Math.round((item.share || 0) * 100);
+      return `<a class="rank-row" href="#/game/${item.id}">
+        <span class="rank-num ${idx < 3 ? 'top' : ''}">${idx + 1}</span>
+        ${statsThumbHtml(item)}
+        <div class="rank-info">
+          <div class="rank-top">
+            <span class="rank-name">${esc(item.name)}</span>
+            <span class="rank-dur">${fmtDuration(item.seconds)}</span>
+          </div>
+          <div class="rank-bar-bg"><div class="rank-bar-fg" style="width:${pct}%"></div></div>
+          <div class="rank-meta">${item.count} 次 · 平均 ${fmtDuration(item.avg_seconds)}${sharePct ? ` · 占 ${sharePct}%` : ''}</div>
+        </div>
+      </a>`;
+    }).join('')
+    : '<p class="muted stats-empty">这个时间段还没有游玩记录。</p>';
+  return `<section class="card stats-card">
+    <div class="card-head-row">
+      <h3>游玩时长排行</h3>
+      <div class="stats-tabs" role="tablist">
+        <button type="button" class="stats-tab ${range === 'all' ? 'active' : ''}" data-stats-rank="all">全部</button>
+        <button type="button" class="stats-tab ${range === 'month' ? 'active' : ''}" data-stats-rank="month">本月</button>
+        <button type="button" class="stats-tab ${range === 'week' ? 'active' : ''}" data-stats-rank="week">本周</button>
+      </div>
+    </div>
+    <div class="inner rank-list">${rows}</div>
+  </section>`;
+}
+
+function renderStatsPeriods(data) {
+  const periods = data.periods || [];
+  const maxSec = Math.max(...periods.map(p => p.seconds), 1);
+  const rows = periods.map(p => {
+    const pct = p.seconds ? Math.max(4, Math.round((p.seconds / maxSec) * 100)) : 0;
+    return `<div class="period-row">
+      <span class="period-lbl">${esc(p.label)}</span>
+      <div class="period-bar-bg"><div class="period-bar-fg" style="width:${pct}%"></div></div>
+      <span class="period-val">${p.seconds ? fmtDurationShort(p.seconds) : '—'}</span>
+    </div>`;
+  }).join('');
+  return `<section class="card stats-card">
+    <h3>游玩时段偏好</h3>
+    <div class="inner period-list">${rows}</div>
+  </section>`;
+}
+
+function renderStatsRecent(data) {
+  const list = data.recent || [];
+  const rows = list.length
+    ? list.map(item => {
+      const startClock = (item.started_at || '').slice(11, 16);
+      const endClock = item.ended_at ? item.ended_at.slice(11, 16) : '';
+      const timeStr = !item.ended_at
+        ? `${fmtAgo(item.started_at)} ${startClock} 起`
+        : `${fmtAgo(item.started_at)} ${startClock} - ${endClock}`;
+      return `<a class="recent-act-row" href="#/game/${item.game_id}">
+        ${statsThumbHtml(item)}
+        <div class="recent-act-info">
+          <div class="recent-act-top">
+            <span class="recent-act-name">${esc(item.game_name)}</span>
+            <span class="recent-act-dur">${item.ended_at ? fmtDuration(item.seconds) : '进行中'}</span>
+          </div>
+          <div class="recent-act-meta">${esc(timeStr)}${item.version ? ` · v${esc(item.version)}` : ''}${item.source === 'manual' ? ' · 手动' : ''}${item.note ? ` · ${esc(item.note)}` : ''}</div>
+        </div>
+      </a>`;
+    }).join('')
+    : '<p class="muted stats-empty">还没有游玩记录。打开一款游戏，或者到游戏页面点「手动补录」吧。</p>';
+  return `<section class="card stats-card">
+    <h3>最近游玩动态</h3>
+    <div class="inner recent-act-list">${rows}</div>
+  </section>`;
+}
+
+function renderStatsBody(data) {
+  const body = $('#stats-body');
+  if (!body) return;
+  const s = data.summary;
+  const longestHtml = s.longest_session && s.longest_session.seconds > 0
+    ? `<a class="link" href="#/game/${s.longest_session.game_id}">${esc(s.longest_session.game_name)}</a>（${fmtDuration(s.longest_session.seconds)}）`
+    : '暂无';
+  body.innerHTML = `
+    <div class="stats-kpis">
+      <div class="kpi-card">
+        <span class="kpi-label">今日游玩</span>
+        <b class="kpi-value">${s.today_seconds ? fmtDuration(s.today_seconds) : '0 分钟'}</b>
+        <span class="kpi-sub">${s.today_count} 次游玩</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">本周游玩</span>
+        <b class="kpi-value">${s.week_seconds ? fmtDuration(s.week_seconds) : '0 分钟'}</b>
+        <span class="kpi-sub">${s.week_count} 次游玩</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">本月游玩</span>
+        <b class="kpi-value">${s.month_seconds ? fmtDuration(s.month_seconds) : '0 分钟'}</b>
+        <span class="kpi-sub">${s.month_count} 次游玩</span>
+      </div>
+      <div class="kpi-card accent">
+        <span class="kpi-label">累计总时长</span>
+        <b class="kpi-value">${s.total_seconds ? fmtDuration(s.total_seconds) : '0 分钟'}</b>
+        <span class="kpi-sub">玩过 ${s.played_games} / ${s.total_games} 款 · 共 ${s.total_count} 次</span>
+      </div>
+    </div>
+    <div class="stats-strip">
+      <span>当前连续游玩 <b>${s.streak_days} 天</b></span>
+      <span>平均每次 <b>${s.avg_session_seconds ? fmtDuration(s.avg_session_seconds) : '—'}</b></span>
+      <span>最长单次 ${longestHtml}</span>
+    </div>
+    ${renderStatsTrend(data)}
+    ${renderStatsHeatmap(data)}
+    <div class="stats-two-col">
+      ${renderStatsRanking(data)}
+      <div class="stats-side-col">
+        ${renderStatsPeriods(data)}
+        ${renderStatsRecent(data)}
+      </div>
+    </div>`;
+}
+
+async function renderStats() {
+  const view = $('#view');
+  const visibility = state.visibilityVersion;
+  view.innerHTML = '<div class="page page-wide"><h1 class="page-title">游玩统计</h1><div id="stats-body" class="stats-body"><p class="muted">统计中……</p></div></div>';
+  try {
+    const data = await api('GET', '/api/stats');
+    if (visibility !== state.visibilityVersion || state.route.page !== 'stats') return;
+    state.stats.data = data;
+    renderStatsBody(data);
+  } catch (e) {
+    if (state.route.page === 'stats' && $('#stats-body')) {
+      $('#stats-body').innerHTML = `<p class="muted">${esc(e.message)}</p>`;
+    }
   }
 }
 
@@ -1364,12 +1782,18 @@ function showShot() {
 function parseRoute() {
   const m = location.hash.match(/^#\/(game|group)\/(\d+)$/);
   if (m) state.route = { page: m[1], id: +m[2] };
-  else state.route = { page: location.hash === '#/settings' ? 'settings' : location.hash === '#/wishlist' ? 'wishlist' : 'home' };
+  else state.route = {
+    page: location.hash === '#/settings' ? 'settings'
+      : location.hash === '#/wishlist' ? 'wishlist'
+        : location.hash === '#/stats' ? 'stats'
+          : 'home',
+  };
 }
 
 function renderView() {
   if (state.route.page === 'game') renderGame(state.route.id);
   else if (state.route.page === 'group') renderGroup(state.route.id);
+  else if (state.route.page === 'stats') renderStats();
   else if (state.route.page === 'settings') renderSettings();
   else renderHome();
 }
@@ -1379,6 +1803,7 @@ function renderAll(full) {
   renderSidebar();
   // 设置页只在整页刷新时画一次，定时刷新游戏列表时不重画，免得冲掉正在改的选项
   if (state.route.page === 'settings') return full && renderView();
+  if (state.route.page === 'stats') return full && renderView();
   if (full || state.route.page !== 'game') return renderView();
   // 游戏页面：资料变了且没在打字时整页重画，否则只更新时长、按钮这些会变的地方
   const g = game(state.route.id);
@@ -1390,12 +1815,14 @@ function renderAll(full) {
 function clearLockedGroupViews() {
   state.visibilityVersion++;
   closeMenu();
-  state.matchId = state.pick = null;
+  state.matchId = state.pick = state.sessionEdit = null;
   state.matchResults = [];
+  state.sessions = { gameId: null, items: [], hasMore: false, summary: null };
+  state.stats.data = null;
   $('#match-q').value = '';
   $('#search').value = state.q = '';
   $('#viewer-img').removeAttribute('src');
-  for (const id of ['match', 'wish-attach', 'viewer', 'group-editor', 'confirm', 'refresh-dialog']) {
+  for (const id of ['match', 'wish-attach', 'viewer', 'group-editor', 'session-dialog', 'confirm', 'refresh-dialog']) {
     if (document.getElementById(id).open) document.getElementById(id).close();
   }
   for (const id of ['match-results', 'wish-local', 'ctx', 'confirm-title', 'confirm-text', 'refresh-results', 'refresh-message', 'toast']) {
@@ -1407,6 +1834,7 @@ function clearLockedGroupViews() {
   renderImportButton();
   void pollImports(true);
   void pollRefresh(true);
+  if (state.route.page === 'stats') renderStats();
 }
 
 function applyLibrary(data, full) {
@@ -1510,7 +1938,7 @@ async function saveField(id, field, value) {
     if (state.route.page === 'home') renderHome();
     if (field === 'name' && $('#hero-name')) $('#hero-name').textContent = value;
     toast('已保存');
-    if (field === 'wish_version') await load(true);
+    if (field === 'wish_version' || field === 'version') await load(true);
   } catch (e) {
     toast(e.message, true);
   }
@@ -1902,6 +2330,12 @@ $('#now-playing').addEventListener('click', e => {
   const id = e.currentTarget.dataset.id;
   if (id) location.hash = `#/game/${id}`;
 });
+$('#summary').title = '查看详细游玩统计';
+$('#summary').addEventListener('click', () => { location.hash = '#/stats'; });
+$('#session-form').addEventListener('submit', saveSessionDialog);
+$('#session-dialog').addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) e.currentTarget.close();
+});
 
 $('#scan').addEventListener('click', startRefresh);
 $('#refresh-dialog').addEventListener('click', e => {
@@ -1925,6 +2359,28 @@ view.addEventListener('click', async e => {
   if (t.hasAttribute('data-add-wish')) return openMatch(null);
   if (t.hasAttribute('data-wish-check')) return checkWish(state.route.id, t);
   if (t.hasAttribute('data-wish-attach')) return openWishAttach(state.route.id);
+  if (t.dataset.statsDays) {
+    state.stats.trendDays = +t.dataset.statsDays;
+    if (state.stats.data) renderStatsBody(state.stats.data);
+    return;
+  }
+  if (t.dataset.statsRank) {
+    state.stats.rankRange = t.dataset.statsRank;
+    if (state.stats.data) renderStatsBody(state.stats.data);
+    return;
+  }
+  if (t.hasAttribute('data-session-add')) return openSessionDialog(state.route.id);
+  if (t.dataset.sessionEdit) {
+    const item = state.sessions.items.find(s => s.id === +t.dataset.sessionEdit);
+    if (item) return openSessionDialog(state.route.id, item);
+    return;
+  }
+  if (t.dataset.sessionDel) return deleteSessionItem(state.route.id, +t.dataset.sessionDel);
+  if (t.hasAttribute('data-sessions-more')) {
+    const g = game(state.route.id);
+    if (g) return loadSessions(g, true);
+    return;
+  }
   if (t.dataset.itch) return itchAction(t.dataset.itch, t);
   if (t.dataset.update) return softwareUpdateAction(t.dataset.update, t);
   if (t.dataset.pickDir) return pickDirectory(t.dataset.pickDir, t);

@@ -271,17 +271,32 @@ def validate_layout(cfg):
                 raise ValueError("下载文件夹和游戏、安卓文件夹要分开，不能是同一个文件夹或互相包含")
 
 
-def game_label(folder):
-    """编号目录另存原名，让游戏库和资料匹配仍然使用游戏名。"""
+def _read_game_info(folder):
     try:
         info = Path(folder) / GAME_INFO
         if info.stat().st_size <= 16_384:
-            name = json.loads(info.read_text(encoding="utf-8")).get("name")
-            if isinstance(name, str) and name.strip():
-                return name.strip()[:300]
+            data = json.loads(info.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
     except (OSError, ValueError, AttributeError):
         pass
+    return {}
+
+
+def game_label(folder):
+    """编号目录另存原名，让游戏库和资料匹配仍然使用游戏名。"""
+    name = _read_game_info(folder).get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:300]
     return Path(folder).name
+
+
+def game_source_label(folder):
+    """压缩包脱壳后若内层文件夹丢掉了版本号，保留原压缩包名用于补提版本。"""
+    name = _read_game_info(folder).get("source_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()[:300]
+    return ""
 
 
 def find_seven_zip(cfg):
@@ -1294,7 +1309,8 @@ def organize(staging, dest, name, at_watch_root):
 def publish_game(staging, dest, title=None):
     """去掉单层包装目录，再完整放进编号目录；游戏内部的资源路径不改。"""
     payload = staging
-    title = title or game_label(staging)
+    initial_title = str(title or game_label(staging) or "").strip()
+    title = initial_title
     while True:
         items = list(payload.iterdir())
         directories = [p for p in items if p.is_dir()]
@@ -1308,7 +1324,11 @@ def publish_game(staging, dest, title=None):
             shutil.move(str(document), str(unique(child / document.name)))
         payload = child
     name = PASSWORD_HINT.sub("", str(title)).strip(" ._-") or "Game"
-    (payload / GAME_INFO).write_text(json.dumps({"name": name[:300]}, ensure_ascii=False) + "\n", encoding="utf-8")
+    source_name = PASSWORD_HINT.sub("", initial_title).strip(" ._-")
+    meta = {"name": name[:300]}
+    if source_name and source_name != name:
+        meta["source_name"] = source_name[:300]
+    (payload / GAME_INFO).write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
     dest.mkdir(parents=True, exist_ok=True)
     incoming = dest / PUBLISHING_DIR / uuid4().hex
     incoming.parent.mkdir(parents=True, exist_ok=True)

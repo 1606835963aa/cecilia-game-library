@@ -12,13 +12,18 @@ def comparison(baseline, current):
         return "unknown"
 
     def parts(text):
-        match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)(?:[ -]?(alpha|beta|rc|a|b)(\d*))?", text.strip(), re.I)
+        match = re.fullmatch(
+            r"[vV]?(\d+(?:\.\d+)*)(?:[ ._-]?(alpha|beta|rc|a|b|fix|hotfix|patch)(\d*))?",
+            text.strip(),
+            re.I,
+        )
         if not match:
             return None
         numbers = [int(n) for n in match.group(1).split(".")]
         while numbers and numbers[-1] == 0:
             numbers.pop()
-        stage = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "rc": 2, None: 3}[match.group(2).lower() if match.group(2) else None]
+        stage_map = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "rc": 2, None: 3, "fix": 4, "hotfix": 4, "patch": 4}
+        stage = stage_map[match.group(2).lower() if match.group(2) else None]
         return numbers, stage, int(match.group(3) or 0)
 
     left, right = parts(baseline), parts(current)
@@ -48,7 +53,7 @@ def record_version(game_id, version, evidence="", status=None):
     version = str(version or "").strip()[:80]
     with library._db_lock, library.connect() as conn:
         game = conn.execute("SELECT * FROM games WHERE id=?", (game_id,)).fetchone()
-        if not game or not game["wishlisted_at"]:
+        if not game or (not game["wishlisted_at"] and not game["meta_source"]):
             return
         now = library.now_str()
         history = json.loads(game["version_history"] or "[]")
@@ -114,5 +119,6 @@ def bind(wish_id, local_id):
 
 def decorate(games):
     for game in games:
-        game["version_comparison"] = comparison(game["wish_version"], game["latest_version"])
+        baseline = game["wish_version"] if game["is_wishlist"] else (game["version"] or game["wish_version"])
+        game["version_comparison"] = comparison(baseline, game["latest_version"])
     return games

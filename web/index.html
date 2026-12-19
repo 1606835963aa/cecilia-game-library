@@ -18,6 +18,7 @@
     <nav class="nav-links">
       <a href="#/" data-nav="home">主页</a>
       <a href="#/wishlist" data-nav="wishlist">愿望单</a>
+      <a href="#/stats" data-nav="stats">统计</a>
       <a href="#/settings" data-nav="settings">设置</a>
     </nav>
     <button id="now-playing" class="now-playing" hidden></button>
@@ -95,6 +96,37 @@
       <span>游戏文件夹、压缩包、游戏的 exe 都可以</span>
     </div>
   </div>
+
+  <dialog id="session-dialog" class="dialog session-dialog" aria-labelledby="session-dialog-title">
+    <form id="session-form" autocomplete="off">
+      <h2 id="session-dialog-title">手动补录游玩时长</h2>
+      <div class="session-fields">
+        <div class="field">
+          <label for="session-start">开始时间</label>
+          <input id="session-start" type="datetime-local" required>
+        </div>
+        <div class="session-dur-row">
+          <div class="field">
+            <label for="session-hours">小时</label>
+            <input id="session-hours" type="number" min="0" max="720" step="1" value="1">
+          </div>
+          <div class="field">
+            <label for="session-mins">分钟</label>
+            <input id="session-mins" type="number" min="0" max="59" step="1" value="0">
+          </div>
+        </div>
+        <div class="field">
+          <label for="session-note">备注（可选）</label>
+          <input id="session-note" type="text" maxlength="200" placeholder="比如：推完第一章、安卓版补录、修正挂机时长">
+        </div>
+      </div>
+      <p id="session-error" class="group-error" role="alert" hidden></p>
+      <div class="dialog-btns">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="submit" class="btn btn-primary" id="session-save">保存</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="confirm" class="dialog">
     <form method="dialog">
